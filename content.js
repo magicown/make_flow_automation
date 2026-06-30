@@ -825,15 +825,33 @@
     return false;
   }
 
+  // 현재 보이는 메뉴 항목 라벨 덤프 (진단용)
+  function dumpMenuItems() {
+    const items = [...document.querySelectorAll('[role="menuitem"],[role="option"]')]
+      .filter(isVisible)
+      .map(m => (m.innerText || m.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 30))
+      .filter(Boolean);
+    return items.length ? items.join(' | ') : '(보이는 메뉴항목 없음)';
+  }
+
   // 한 타일을 원본 다운로드로 저장 → 성공 true
   async function downloadViaMenu(tileId, base) {
     try { await chrome.runtime.sendMessage({ type: 'setExpectedDownload', base }); } catch (e) {}
     if (!(await clickMoreFor(tileId))) { log('⚠️ ⋮(More) 버튼 못 찾음'); return false; }
-    await sleep(500);
-    if (!(await clickMenuItem(/^\s*download\s*$|다운로드/i))) { log('⚠️ Download 메뉴 없음'); try { document.body.click(); } catch(e){} return false; }
-    await sleep(600);
-    // 크기 옵션(1K Original size / 원본 크기 등)
-    if (!(await clickMenuItem(/original size|원본/i))) { log('⚠️ Original size 옵션 못 찾음'); try { document.body.click(); } catch(e){} return false; }
+    await sleep(700);
+    // 'Download'(포함 매칭) — 아이콘텍스트가 붙어있어도 잡히게
+    if (!(await clickMenuItem(/download|다운로드|내려받기|저장/i))) {
+      log('⚠️ Download 메뉴 없음 — 현재 항목: ' + dumpMenuItems());
+      try { document.body.click(); } catch (e) {}
+      return false;
+    }
+    await sleep(800);
+    // 크기 옵션(1K Original size / 원본 등)
+    if (!(await clickMenuItem(/original size|원본|original|\d+k/i))) {
+      log('⚠️ Original size 옵션 없음 — 현재 항목: ' + dumpMenuItems());
+      try { document.body.click(); } catch (e) {}
+      return false;
+    }
     await sleep(1800);  // 다운로드 트리거 대기
     log(`📥 원본 저장 요청: ${base}.*`);
     return true;
