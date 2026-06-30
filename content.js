@@ -1,0 +1,998 @@
+// ============================================================
+// content.js (ISOLATED world) — v8.0
+//   - 사이드패널 ↔ Flow 페이지의 자동화 메인 로직
+//   - Slate 조작은 page_bridge.js(MAIN world)에 위임
+//   - 진행률은 originalIndex 기준 (옵션 2)
+//   - v6.0: 에셋 선택 시 확장자 제거 정확매칭 + "프롬프트에 추가" 버튼 클릭
+//   - v6.1: 에셋 후보 수집을 role="option" + img alt 기반으로 변경
+//   - v6.1.1: 본편/에셋 프롬프트 본문을 청크(4글자) 단위 타이핑 입력으로 변경
+//   - v6.1.2: 에셋 검색 시 NFC/NFD 양쪽 시도 + 정규화 비교 (macOS 한글 파일명 대응)
+//   - v6.1.3: 다운로드 파일명에서 공백 유지 (언더바 치환 제거)
+//   - v7.0: 타임아웃 20분/전체정지, 한 글자 타이핑+잉여문자 자동제거, 거짓 로그 수정, AutoHotkey 트리거 픽셀
+//   - v7.1: 타이핑 15~35ms로 안정화(누락 방지) + 끝부분 잉여 검증을 내용 비교 방식으로 강화
+//   - v7.2: 타이핑을 beforeinput/input 이벤트 시뮬레이션 방식으로 교체 (멘션 있어도 누락 없음)
+//   - v8.0: 생성실패 자동 건너뛰기/연속실패 중지, 강제종료, 옛이미지 오다운로드 방지, 종료 안내창
+// ============================================================
+(function() {
+  if (window.__FLOW_HELPER_LOADED__) {
+    console.log('[FlowHelper] already loaded, skip');
+    return;
+  }
+  window.__FLOW_HELPER_LOADED__ = true;
+  console.log('[FlowHelper] content.js loaded (v8.0)');
+
+  // ---------- 상태 ----------
+  //   'idle' | 'running' | 'waiting_user' | 'downloading' | 'stopped' | 'force_stopped'
+  let state = 'idle';
+  let prompts = [];
+  let settings = {};
+
+  // ---------- 실행 추적 (v8.0) ----------
+  let runStats = null;   // 자동화 1회 실행의 누적 통계
+  function resetRunStats() {
+    runStats = {
+      completed: [],       // 정상 완료 항목 [{num, id, memo}]
+      partial: [],         // 부분 완료 (예상보다 적게 받음) [{num, id, memo, got, expected}]
+      skipped: [],         // 건너뛴 항목 (생성 실패) [{num, id, memo}]
+      lastCompletedNum: 0, // 마지막으로 다운로드까지 끝난 번호
+      lastCompletedItem: null,
+      consecutiveFails: 0, // 연속 생성 실패 횟수 (성공 시 리셋)
+      knownSrcsAtStart: new Set(), // 시작 시점에 이미 화면에 있던 이미지 src (옛 이미지)
+      stopReason: null     // 'completed' | 'daily_limit' | 'user_stop' | 'force_stop' | 'user_timeout'
+    };
+  }
+
+  // ---------- 유틸 ----------
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const rand  = (min, max) => min + Math.random() * (max - min);
+  const wait  = (min, max) => sleep(rand(min, max));
+
+  function log(text) {
+    console.log('[FlowHelper]', text);
+    try {
+      chrome.runtime.sendMessage({ type: 'log', text, stage: settings.stage || 1 });
+    } catch(e) {}
+  }
+  function progress(current, total) {
+    try {
+      chrome.runtime.sendMessage({
+        type: 'progress', current, total, stage: settings.stage || 1
+      });
+    } catch(e) {}
+  }
+  function done() {
+    try {
+      chrome.runtime.sendMessage({ type: 'done', stage: settings.stage || 1 });
+    } catch(e) {}
+  }
+  function isVisible(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && !el.disabled;
+  }
+
+  // ---------- page_bridge 호출 ----------
+  let bridgeCallId = 0;
+  function callBridge(cmd, args = {}, timeoutMs = 3000) {
+    return new Promise((resolve) => {
+      const id = ++bridgeCallId;
+      const handler = (e) => {
+        if (!e.detail || e.detail.id !== id) return;
+        document.removeEventListener('__fh_result', handler);
+        resolve(e.detail.result);
+      };
+      document.addEventListener('__fh_result', handler);
+      document.dispatchEvent(new CustomEvent('__fh_cmd', { detail: { id, cmd, args } }));
+      setTimeout(() => {
+        document.removeEventListener('__fh_result', handler);
+        resolve({ ok: false, error: 'bridge timeout' });
+      }, timeoutMs);
+    });
+  }
+
+  // ---------- DOM 헬퍼 ----------
+  function getEditor() {
+    return document.querySelector('div[data-slate-editor="true"]');
+  }
+
+  function getAddButton() {
+    const btns = document.querySelectorAll('button[aria-haspopup="dialog"]');
+    for (const b of btns) {
+      const icon = b.querySelector('i');
+      if (icon && icon.textContent.trim().includes('add') && isVisible(b)) return b;
+    }
+    return null;
+  }
+
+  function findAssetSearchInput() {
+    const inputs = document.querySelectorAll('input');
+    for (const inp of inputs) {
+      const ph = inp.placeholder || '';
+      if (!isVisible(inp)) continue;
+      if (ph.includes('애셋') || ph.includes('검색') || ph.toLowerCase().includes('search')) {
+        return inp;
+      }
+    }
+    return null;
+  }
+
+  // ---------- 에디터 조작 ----------
+  async function clearEditor() {
+    const editor = getEditor();
+    if (editor) editor.focus();
+    const r = await callBridge('clear');
+    if (!r.ok) log('⚠️ 에디터 클리어 실패: ' + r.error);
+    return r.ok;
+  }
+
+  // 텍스트를 한 글자씩 타이핑하듯 입력 (이벤트 시뮬레이션 방식)
+  //   - Slate API 직접 호출 대신 keydown/beforeinput/input/keyup 이벤트를 발생시켜
+  //     Slate가 스스로 커서(selection)를 관리하게 함 → 멘션이 있어도 누락 없음
+  //   - 텍스트 입력 이벤트는 Flow가 막지 않음 (isTrusted 무관)
+  //   - 속도: 10~25ms/자 (400자 ≈ 7초)
+  async function insertText(text, opts = {}) {
+    const editor = getEditor();
+    if (!editor) { log('⚠️ 에디터 없음'); return false; }
+    editor.focus();
+    editor.click();
+    await wait(150, 300);
+
+    const minDelay = opts.minDelay || 10;
+    const maxDelay = opts.maxDelay || 25;
+
+    if (!text) return true;
+
+    // 1) 한 글자씩 이벤트로 입력
+    for (let i = 0; i < text.length; i++) {
+      if (state === 'stopped') {
+        // 중지 요청 시: 남은 글자를 빠르게 마저 입력하고 종료
+        for (let j = i; j < text.length; j++) {
+          typeOneChar(editor, text[j]);
+        }
+        return true;
+      }
+      typeOneChar(editor, text[i]);
+      await sleep(minDelay + Math.random() * (maxDelay - minDelay));
+    }
+
+    await wait(200, 400);
+
+    // 2) 입력 후 검증: 끝부분 잉여 문자 확인 후 제거 (안전장치)
+    const r = await callBridge('getText');
+    if (r.ok && typeof r.text === 'string') {
+      const actual = r.text;
+      const tailLen = Math.min(30, text.length);
+      const anchor = text.slice(text.length - tailLen);
+      const anchorPos = actual.lastIndexOf(anchor);
+      if (anchorPos >= 0) {
+        const anchorEnd = anchorPos + anchor.length;
+        const excess = actual.length - anchorEnd;
+        if (excess > 0) {
+          log(`🧹 끝부분 잉여 문자 ${excess}자 감지 → 제거`);
+          const del = await callBridge('deleteTail', { count: excess });
+          if (del.ok && del.deleted > 0) {
+            log(`🧹 ${del.deleted}자 제거 완료`);
+          } else if (!del.ok) {
+            log(`⚠️ 잉여 제거 실패: ${del.error}`);
+          }
+        }
+      } else {
+        log(`⚠️ 입력 검증: 끝부분 불일치 (누락 의심) — 수동 확인 권장`);
+      }
+    }
+
+    return true;
+  }
+
+  // 한 글자를 키 입력 이벤트 시퀀스로 입력
+  //   keydown → beforeinput(insertText) → input(insertText) → keyup
+  //   Slate가 이 이벤트들을 받아 스스로 현재 커서 위치에 글자를 삽입함
+  function typeOneChar(editor, char) {
+    const code = /^[a-zA-Z]$/.test(char) ? `Key${char.toUpperCase()}` : '';
+    const cc = char.charCodeAt(0);
+    editor.dispatchEvent(new KeyboardEvent('keydown', {
+      key: char, code, keyCode: cc, which: cc,
+      bubbles: true, cancelable: true
+    }));
+    editor.dispatchEvent(new InputEvent('beforeinput', {
+      inputType: 'insertText', data: char,
+      bubbles: true, cancelable: true, composed: true
+    }));
+    editor.dispatchEvent(new InputEvent('input', {
+      inputType: 'insertText', data: char,
+      bubbles: true, composed: true
+    }));
+    editor.dispatchEvent(new KeyboardEvent('keyup', {
+      key: char, code, keyCode: cc, which: cc,
+      bubbles: true
+    }));
+  }
+
+  async function getEditorText() {
+    const r = await callBridge('getText');
+    return r.ok ? r.text : '';
+  }
+
+  // ---------- 에셋 팝업 ----------
+  async function waitForAssetPopup(timeoutMs = 6000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (findAssetSearchInput()) return true;
+      const dialog = document.querySelector('[role="dialog"]');
+      if (dialog && dialog.querySelector('img')) return true;
+      await sleep(200);
+    }
+    return false;
+  }
+
+  async function waitForPopupClose(timeoutMs = 5000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (!findAssetSearchInput()) {
+        const dlg = document.querySelector('[role="dialog"]');
+        if (!dlg || dlg.getBoundingClientRect().width === 0) return true;
+      }
+      await sleep(200);
+    }
+    return false;
+  }
+
+  // 파일명에서 확장자 제거 ("홍만득.jpeg" → "홍만득")
+  function stripExt(s) {
+    return (s || '').replace(/\.(jpe?g|png|webp|gif|bmp|mp4|mov|webm|avif)$/i, '').trim();
+  }
+
+  // "프롬프트에 추가" 버튼 찾기 (검증된 방식)
+  function findAddToPromptButton() {
+    const btns = [...document.querySelectorAll('button')];
+    return btns.find(b => {
+      if (!isVisible(b)) return false;
+      const label = (b.getAttribute('aria-label') || '').toLowerCase();
+      const text  = (b.textContent || '').toLowerCase();
+      return label.includes('프롬프트에 추가') || text.includes('프롬프트에 추가')
+          || label.includes('add to prompt') || text.includes('add to prompt');
+    }) || null;
+  }
+
+  async function clickAddToPrompt(timeoutMs = 4000) {
+    // 시작 전 잠깐 대기: 이전 호출의 옛 버튼이 사라질 시간을 줌
+    await sleep(300);
+
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const btn = findAddToPromptButton();
+      if (btn) {
+        btn.click();
+        // 클릭 후 잠깐 대기 → 팝업 닫힘 검증
+        await sleep(500);
+        const dialog = document.querySelector('[role="dialog"]');
+        const stillOpen = dialog && dialog.getBoundingClientRect().width > 0;
+        if (stillOpen) {
+          // 팝업이 안 닫혔으면 한 번 더 시도 (가끔 첫 클릭이 무효 처리됨)
+          await sleep(300);
+          const btn2 = findAddToPromptButton();
+          if (btn2) {
+            btn2.click();
+            await sleep(500);
+            const dialog2 = document.querySelector('[role="dialog"]');
+            if (dialog2 && dialog2.getBoundingClientRect().width > 0) {
+              log('⚠️ "프롬프트에 추가" 클릭 후 팝업이 닫히지 않음');
+              return false;
+            }
+          }
+        }
+        log('➕ "프롬프트에 추가" 추가 완료');
+        return true;
+      }
+      await sleep(200);
+    }
+    // 진짜로 버튼을 못 찾은 경우만 경고
+    log('⚠️ "프롬프트에 추가" 버튼 못 찾음 (시간 초과)');
+    return false;
+  }
+
+  // 검색창에 한 글자씩 입력
+  async function typeInSearchInput(input, text) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, '');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await wait(150, 300);
+    for (const ch of text) {
+      setter.call(input, input.value + ch);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(20 + Math.random() * 40);
+    }
+  }
+
+  // 현재 검색 결과 후보 수집 (role=option → 폴백 div)
+  function collectAssetCandidates() {
+    const dialog = document.querySelector('[role="dialog"]');
+    const scope = dialog || document;
+    const candidates = [];
+
+    // 1차: role="option" 기반 (Flow 현재 구조)
+    const options = [...scope.querySelectorAll('[role="option"]')];
+    options.forEach(opt => {
+      if (!isVisible(opt)) return;
+      const img = opt.querySelector('img');
+      let label = (img && img.getAttribute('alt')) || opt.textContent.trim();
+      label = label.replace(/\s+/g, ' ').trim();
+      if (!label) return;
+      candidates.push({ el: opt, label, labelNoExt: stripExt(label) });
+    });
+
+    // 2차 폴백: cursor:pointer + img
+    if (candidates.length === 0) {
+      scope.querySelectorAll('div').forEach(div => {
+        if (getComputedStyle(div).cursor !== 'pointer') return;
+        if (!div.querySelector('img')) return;
+        const r = div.getBoundingClientRect();
+        if (r.width < 50 || r.height < 50 || r.width > 400) return;
+
+        const img = div.querySelector('img');
+        let label = (img && img.getAttribute('alt')) || '';
+        if (!label) {
+          div.querySelectorAll('div').forEach(c => {
+            if (c.children.length === 0 && c.textContent.trim()) {
+              if (!label) label = c.textContent.trim();
+            }
+          });
+        }
+        if (!label) label = div.textContent.replace(/\s+/g, ' ').trim().substring(0, 60);
+        candidates.push({ el: div, label, labelNoExt: stripExt(label) });
+      });
+    }
+    return candidates;
+  }
+
+  // 후보 중에서 name과 매칭되는 항목 찾기 (NFC 정규화 비교)
+  //   반환: { el, label } 또는 null
+  function matchCandidate(candidates, name) {
+    if (candidates.length === 0) return null;
+    const nameNFC = name.normalize('NFC');
+
+    // 1순위: 확장자 뗀 이름이 정확히 일치 (양쪽 NFC 정규화)
+    const exact = candidates.find(c => c.labelNoExt.normalize('NFC') === nameNFC);
+    if (exact) return { ...exact, matchType: 'exact' };
+
+    // 2순위: 검색 결과가 딱 1개
+    if (candidates.length === 1) return { ...candidates[0], matchType: 'single' };
+
+    // 3순위: 부분 일치 (NFC 정규화)
+    const partial = candidates.find(c => {
+      const lblNFC = c.labelNoExt.normalize('NFC');
+      return lblNFC.includes(nameNFC) || nameNFC.includes(lblNFC);
+    });
+    if (partial) return { ...partial, matchType: 'partial' };
+
+    return null;
+  }
+
+  // 한 가지 형식(NFC 또는 NFD)으로 검색 + 매칭 시도
+  //   성공 시 매칭된 후보 정보 반환, 실패 시 null
+  async function trySearchWithForm(input, name, form) {
+    const query = name.normalize(form);
+    await typeInSearchInput(input, query);
+    log(`🔎 "${name}" 검색 중... (${form})`);
+    await wait(1200, 2000);
+
+    // 결과 렌더링 대기하며 몇 번 재확인
+    for (let retry = 0; retry < 6; retry++) {
+      const candidates = collectAssetCandidates();
+      const matched = matchCandidate(candidates, name);
+      if (matched) return matched;
+      if (candidates.length > 0) {
+        // 후보는 떴는데 매칭 안 됨 → 이 형식으로는 실패로 간주하고 빠르게 빠짐
+        log(`   후보 ${candidates.length}개 (${form}) 매칭 없음: [${candidates.map(c => c.labelNoExt).join(', ').substring(0, 60)}]`);
+        return null;
+      }
+      await sleep(400);
+    }
+    return null;  // 후보 자체가 안 뜸
+  }
+
+  async function searchAndSelectAsset(name) {
+    const input = findAssetSearchInput();
+    if (!input) { log(`⚠️ "${name}" 검색창 없음`); return false; }
+
+    input.focus();
+
+    // 1) NFC로 먼저 시도 (Windows·웹 표준)
+    let matched = await trySearchWithForm(input, name, 'NFC');
+
+    // 2) 실패하면 NFD로 재시도 (macOS 파일시스템에서 업로드된 에셋)
+    if (!matched) {
+      log(`   NFC 실패 → NFD로 재시도`);
+      matched = await trySearchWithForm(input, name, 'NFD');
+    }
+
+    if (matched) {
+      const typeLabel = matched.matchType === 'exact' ? '정확 일치'
+                      : matched.matchType === 'single' ? '단일 결과 선택'
+                      : '부분 일치(정확 일치 없음)';
+      const icon = matched.matchType === 'partial' ? '⚠️' : '🎯';
+      log(`${icon} ${typeLabel}: "${matched.label}"`);
+      matched.el.click();
+      await wait(500, 800);
+      return await clickAddToPrompt();
+    }
+
+    log(`❌ "${name}" 매칭 실패 (NFC/NFD 모두 시도함)`);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    return false;
+  }
+
+  // ---------- 프롬프트 파싱 ----------
+  function extractAssetNames(text) {
+    const names = [];
+    const regex = /@\[([^\]]+)\]/g;
+    let m;
+    while ((m = regex.exec(text)) !== null) names.push(m[1]);
+    return names;
+  }
+
+  // ---------- 프롬프트 입력 ----------
+  async function inputPrompt(promptText, stage) {
+    log(`✏️ 입력: "${promptText.substring(0, 60)}${promptText.length > 60 ? '...' : ''}"`);
+
+    await clearEditor();
+    await wait(300, 500);
+
+    if (stage === 2) {
+      const assetNames = extractAssetNames(promptText);
+      for (const name of assetNames) {
+        if (state === 'stopped') return false;
+        await wait(500, 900);
+
+        const addBtn = getAddButton();
+        if (!addBtn) {
+          log(`⚠️ + 버튼 못 찾음, "${name}" 건너뜀`);
+          continue;
+        }
+        addBtn.click();
+        log(`🔗 "${name}" 에셋 팝업 열기`);
+        await wait(800, 1300);
+
+        const opened = await waitForAssetPopup();
+        if (!opened) {
+          log(`⚠️ "${name}" 팝업 안 열림`);
+          continue;
+        }
+
+        await wait(300, 600);
+        await searchAndSelectAsset(name);
+        await waitForPopupClose();
+        await wait(500, 900);
+      }
+    }
+
+    const cleanText = stage === 2
+      ? promptText.replace(/@\[([^\]]+)\]/g, '$1').replace(/\s{2,}/g, ' ').trim()
+      : promptText;
+
+    const editor = getEditor();
+    if (editor) { editor.focus(); editor.click(); }
+    await wait(200, 400);
+
+    const inserted = await insertText(cleanText);
+    if (!inserted) return false;
+
+    await wait(300, 500);
+    return true;
+  }
+
+  // ---------- 사용자 Generate 클릭 대기 오버레이 ----------
+  function showWaitOverlay(currentNum, total, item) {
+    removeWaitOverlay();
+    const overlay = document.createElement('div');
+    overlay.id = '__fh_overlay';
+    overlay.style.cssText = `
+      position: fixed; top: 24px; right: 24px; z-index: 2147483647;
+      background: #08091f;
+      border: 1px solid #1e2448;
+      color: #e8eaf0; padding: 18px 22px; border-radius: 12px;
+      box-shadow: 0 12px 36px rgba(0,0,0,0.6);
+      font-family: -apple-system, BlinkMacSystemFont, "Noto Sans KR", sans-serif;
+      font-size: 13px; max-width: 340px; line-height: 1.5;
+    `;
+    overlay.innerHTML = `
+      <style>
+        @keyframes __fh_blink {
+          0%, 100% { opacity: 1; }
+          50%      { opacity: 0.35; }
+        }
+        #__fh_overlay .__fh_blink {
+          color: #ec2123;
+          font-weight: 900;
+          animation: __fh_blink 1s ease-in-out infinite;
+        }
+      </style>
+      <div style="font-size:15px; margin-bottom:8px;">
+        <span class="__fh_blink">▶ Generate 또는 Enter</span><br>
+        <span style="font-size:12px; color:#7880a0; font-weight:500;">를 눌러 대기 중...</span>
+      </div>
+      <div style="padding-top:8px; border-top:1px solid #1e2448; font-size:12px;">
+        <span style="color:#7880a0;">${currentNum}/${total}</span>
+        <span style="color:#e8eaf0; font-weight:600;"> · ${item.id || ''} ${item.memo || ''}</span><br>
+        <span style="color:#7880a0; font-size:11px;">"${(item.prompt || '').substring(0, 50)}${item.prompt && item.prompt.length > 50 ? '...' : ''}"</span>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    // ── AutoHotkey용 트리거 픽셀 (20×20 마젠타) ──
+    // 알림 박스 우측 하단에 배치. 알림이 떴을 때만 보이므로
+    // AutoHotkey가 이 색을 감지하면 "Generate 누를 차례"라는 신호.
+    // (overlay 자체는 깜빡임이 있어서, 트리거 픽셀은 별도 div로 두어 색상 고정)
+    const pixel = document.createElement('div');
+    pixel.id = '__fh_trigger_pixel';
+    // 알림 박스의 우측 하단 안쪽 (top: 24px + 박스 높이, right: 24px + 8px 안쪽)
+    // 알림 박스 높이가 가변이라 박스 우측 하단을 따로 계산하기 어려움
+    // → 알림 박스 바로 아래 우측에 별도 표시 (사이드패널 화면 우측 상단 영역, 위치 안정적)
+    pixel.style.cssText = `
+      position: fixed;
+      top: 4px;
+      right: 4px;
+      width: 20px;
+      height: 20px;
+      background: #FF00FF;
+      z-index: 2147483647;
+      pointer-events: none;
+    `;
+    document.body.appendChild(pixel);
+  }
+
+  function removeWaitOverlay() {
+    const old = document.getElementById('__fh_overlay');
+    if (old) old.remove();
+    const pix = document.getElementById('__fh_trigger_pixel');
+    if (pix) pix.remove();
+  }
+
+  // ---------- 종료 안내창 (v8.0) ----------
+  function removeEndOverlay() {
+    const old = document.getElementById('__fh_end_overlay');
+    if (old) old.remove();
+  }
+
+  function showEndOverlay(totalOriginal) {
+    removeEndOverlay();
+    if (!runStats) return;
+
+    const reason = runStats.stopReason;
+    // 정상 완료 vs 비정상 중단에 따라 헤더/색상 다르게
+    let headerIcon, headerText, headerColor, reasonText;
+    if (reason === 'completed') {
+      headerIcon = '✅';
+      headerText = '자동화 완료';
+      headerColor = '#00d48a';
+      reasonText = '';
+    } else if (reason === 'daily_limit') {
+      headerIcon = '⛔';
+      headerText = '자동화 중단';
+      headerColor = '#ec2123';
+      reasonText = '이유: 연속 생성 실패 (일일 한도 추정)';
+    } else if (reason === 'user_timeout') {
+      headerIcon = '⏱️';
+      headerText = '자동화 중단';
+      headerColor = '#f0b429';
+      reasonText = '이유: 사용자 클릭 대기 시간 초과 (20분)';
+    } else if (reason === 'force_stop') {
+      headerIcon = '⛔';
+      headerText = '강제 종료됨';
+      headerColor = '#ec2123';
+      reasonText = '이유: 사용자 강제 종료';
+    } else { // user_stop
+      headerIcon = '⏹️';
+      headerText = '중지됨';
+      headerColor = '#f0b429';
+      reasonText = '이유: 사용자 중지';
+    }
+
+    // 다음 시작 안내 (마지막 완료 다음 번호)
+    let nextGuide = '';
+    if (reason === 'daily_limit' || reason === 'user_timeout' || reason === 'force_stop' || reason === 'user_stop') {
+      if (runStats.lastCompletedNum > 0) {
+        const nextNum = runStats.lastCompletedNum + 1;
+        nextGuide = `
+          <div style="margin-top:10px; padding:10px 12px; background:#0c1530; border-radius:8px; border-left:3px solid ${headerColor};">
+            <div style="color:#00d48a; font-weight:700; font-size:13px;">✅ ${runStats.lastCompletedNum}번까지 완료</div>
+            <div style="color:#e8eaf0; font-size:12px; margin-top:4px;">▶ 이어서 하려면 <b>${nextNum}번</b>부터 시작하세요</div>
+          </div>`;
+      } else {
+        nextGuide = `
+          <div style="margin-top:10px; padding:10px 12px; background:#0c1530; border-radius:8px;">
+            <div style="color:#7880a0; font-size:12px;">완료된 항목이 없습니다. 처음부터 다시 시도하세요.</div>
+          </div>`;
+      }
+    }
+
+    // 건너뛴 항목 목록 (0장 = 다시 만들어야 함)
+    let skippedHtml = '';
+    if (runStats.skipped.length > 0) {
+      const items = runStats.skipped.map(s =>
+        `<div style="color:#e8eaf0; font-size:11px; padding:1px 0;">· ${s.id} ${s.memo}</div>`
+      ).join('');
+      skippedHtml = `
+        <div style="margin-top:10px;">
+          <div style="color:#ec2123; font-weight:700; font-size:12px;">⏭️ 건너뜀 (생성 실패) — 다시 만드세요</div>
+          <div style="margin-top:4px; max-height:90px; overflow-y:auto;">${items}</div>
+        </div>`;
+    }
+
+    // 부분 완료 항목 (사용자 선택)
+    let partialHtml = '';
+    if (runStats.partial.length > 0) {
+      const items = runStats.partial.map(p =>
+        `<div style="color:#e8eaf0; font-size:11px; padding:1px 0;">· ${p.id} ${p.memo} (${p.got}/${p.expected}장)</div>`
+      ).join('');
+      partialHtml = `
+        <div style="margin-top:10px;">
+          <div style="color:#f0b429; font-weight:700; font-size:12px;">⚠️ 부분 완료 — 필요시 다시</div>
+          <div style="margin-top:4px; max-height:70px; overflow-y:auto;">${items}</div>
+        </div>`;
+    }
+
+    const overlay = document.createElement('div');
+    overlay.id = '__fh_end_overlay';
+    overlay.style.cssText = `
+      position: fixed; top: 24px; right: 24px; z-index: 2147483647;
+      background: #08091f; border: 1px solid #1e2448;
+      color: #e8eaf0; padding: 18px 20px; border-radius: 12px;
+      box-shadow: 0 12px 40px rgba(0,0,0,0.7);
+      font-family: -apple-system, BlinkMacSystemFont, "Noto Sans KR", sans-serif;
+      font-size: 13px; width: 340px; line-height: 1.5;
+    `;
+    overlay.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-size:16px; font-weight:800; color:${headerColor};">${headerIcon} ${headerText}</span>
+        <span id="__fh_end_close" style="cursor:pointer; color:#7880a0; font-size:18px; padding:0 4px;">×</span>
+      </div>
+      ${reasonText ? `<div style="color:#7880a0; font-size:12px; margin-top:6px;">${reasonText}</div>` : ''}
+      <div style="margin-top:10px; padding-top:10px; border-top:1px solid #1e2448; font-size:12px; color:#e8eaf0;">
+        총 ${totalOriginal}개 · 완료 <b style="color:#00d48a;">${runStats.completed.length}</b> · 부분 <b style="color:#f0b429;">${runStats.partial.length}</b> · 건너뜀 <b style="color:#ec2123;">${runStats.skipped.length}</b>
+      </div>
+      ${nextGuide}
+      ${skippedHtml}
+      ${partialHtml}
+      <div style="margin-top:14px; text-align:right;">
+        <button id="__fh_end_ok" style="background:${headerColor}; color:#fff; border:none; padding:7px 20px; border-radius:7px; font-size:13px; font-weight:700; cursor:pointer;">확인</button>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    const close = () => removeEndOverlay();
+    document.getElementById('__fh_end_close').addEventListener('click', close);
+    document.getElementById('__fh_end_ok').addEventListener('click', close);
+  }
+
+  async function waitForUserGenerate(initialTileIds, timeoutMs = 20 * 60 * 1000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (state === 'stopped' || state === 'force_stopped') return null;
+      const currentIds = getCurrentTileIds();
+      const newIds = [...currentIds].filter(id => !initialTileIds.has(id));
+      if (newIds.length > 0) return newIds;
+      await sleep(500);
+    }
+    return null;
+  }
+
+  // ---------- 타일 추적 ----------
+  function getCurrentTileIds() {
+    const ids = new Set();
+    document.querySelectorAll('div[data-tile-id]').forEach(d => {
+      ids.add(d.dataset.tileId);
+    });
+    return ids;
+  }
+
+  // 현재 화면에 있는 모든 이미지 src 수집 (옛 이미지 식별용)
+  function collectAllImageSrcs() {
+    const srcs = new Set();
+    document.querySelectorAll('img').forEach(img => {
+      if (img.src && img.src.includes('labs.google')) {
+        srcs.add(img.src);
+      }
+    });
+    return srcs;
+  }
+
+  function getTileInfo(tileId) {
+    const divs = document.querySelectorAll(`div[data-tile-id="${tileId}"]`);
+    for (const div of divs) {
+      const img = div.querySelector('img');
+      const hasImg = img && img.src && img.src.includes('labs.google');
+      return { hasImg, imgSrc: hasImg ? img.src : null };
+    }
+    return null;
+  }
+
+  // 생성 완료 대기 (v8.0)
+  //   - 최대 10분 대기
+  //   - 새 이미지가 하나라도 완성되면 즉시 반환 안 하고, 모두 완성되거나 타임아웃까지 대기
+  //   - 단, 시작 시점에 이미 있던 옛 이미지 src는 제외 (오다운로드 방지)
+  //   - 반환: { results: {tid:src}, timedOut: bool }
+  async function waitForTilesComplete(tileIds, expectedCount, timeoutMs = 10 * 60 * 1000) {
+    const start = Date.now();
+    const results = {};
+    let lastLog = 0;
+    const knownOld = runStats ? runStats.knownSrcsAtStart : new Set();
+
+    while (Date.now() - start < timeoutMs) {
+      // 강제 종료 요청 시 즉시 빠짐
+      if (state === 'force_stopped') {
+        return { results, timedOut: false, forced: true };
+      }
+
+      let allDone = true;
+      for (const tid of tileIds) {
+        if (results[tid]) continue;
+        const info = getTileInfo(tid);
+        if (info && info.hasImg && !knownOld.has(info.imgSrc)) {
+          // 새로 생성된 이미지만 (옛 이미지 src 제외)
+          results[tid] = info.imgSrc;
+          log(`🖼️ 완성 (${Object.keys(results).length}/${tileIds.length})`);
+        } else {
+          allDone = false;
+        }
+      }
+      if (allDone) return { results, timedOut: false };
+
+      if (Date.now() - lastLog > 30000) {
+        lastLog = Date.now();
+        const mins = Math.floor((Date.now() - start) / 60000);
+        log(`⏳ 생성 대기 중... (${Object.keys(results).length}/${tileIds.length}) [${mins}분 경과]`);
+      }
+      await sleep(1500);
+    }
+
+    // 10분 타임아웃
+    return { results, timedOut: true };
+  }
+
+  // ---------- 파일명 ----------
+  function sanitize(s) {
+    return (s || '')
+      .replace(/[\\/:*?"<>|]/g, '_')   // OS 금지 문자만 _로 치환
+      .replace(/[\r\n\t]+/g, ' ')      // 줄바꿈/탭은 공백으로 (공백 자체는 유지)
+      .replace(/ {2,}/g, ' ')          // 연속 공백은 1칸으로
+      .trim()
+      .substring(0, 80);
+  }
+
+  function buildFilename(item, subIndex, total) {
+    const folder = sanitize(settings.folderName || 'flow_output');
+    const memo = sanitize(item.memo) || sanitize(item.id) || `image_${Date.now()}`;
+    const suffix = total > 1 ? `_${subIndex + 1}` : '';
+    return `${folder}/${memo}${suffix}.png`;
+  }
+
+  // ---------- 다운로드 ----------
+  async function downloadResults(imgUrls, item) {
+    const total = imgUrls.length;
+    for (let i = 0; i < imgUrls.length; i++) {
+      // 중지 요청이 와도 이미 받은 이미지는 끝까지 다운로드
+      const url = imgUrls[i];
+      const filename = buildFilename(item, i, total);
+      try {
+        const resp = await chrome.runtime.sendMessage({
+          type: 'download', url, filename
+        });
+        if (resp && resp.ok) {
+          log(`📥 저장: ${filename}`);
+        } else {
+          log(`⚠️ 저장 실패: ${filename} (${resp && resp.error})`);
+        }
+      } catch (e) {
+        log(`⚠️ 다운로드 메시지 실패: ${e.message}`);
+      }
+      await wait(200, 500);
+    }
+  }
+
+  // ---------- 메인 루프 ----------
+  async function runAutomation() {
+    if (state === 'running' || state === 'waiting_user' || state === 'downloading') {
+      log('⚠️ 이미 실행 중');
+      return;
+    }
+    state = 'running';
+    resetRunStats();
+    const stage = settings.stage || 1;
+    const expectedImageCount = settings.expectedImageCount || 2;
+    const totalOriginal = settings.totalOriginal || prompts.length;
+    const startNum = settings.startNum || 1;
+
+    // 시작 시점에 이미 화면에 있던 이미지 src 기록 (옛 이미지 오다운로드 방지)
+    runStats.knownSrcsAtStart = collectAllImageSrcs();
+
+    log('━━━━━━━━━━━━━━━━━━━━');
+    log(`▶ ${stage}단계 자동화 시작`);
+    log(`   대상: ${prompts.length}개 (전체 ${totalOriginal}개 중 ${startNum}번부터)`);
+    log(`   장당 ${expectedImageCount}장 예상`);
+    log(`📁 저장 폴더: Downloads/${settings.folderName}/`);
+    log(`   (시작 시점 기존 이미지 ${runStats.knownSrcsAtStart.size}개 기록 — 재다운로드 방지)`);
+    log('━━━━━━━━━━━━━━━━━━━━');
+
+    for (let i = 0; i < prompts.length; i++) {
+      if (state === 'stopped' || state === 'force_stopped') break;
+      const item = prompts[i];
+      const displayNum = (item.originalIndex !== undefined ? item.originalIndex : i) + 1;
+
+      log(`\n[${displayNum}/${totalOriginal}] ${item.id} | ${item.memo}`);
+
+      // 1) 프롬프트 입력
+      const ok = await inputPrompt(item.prompt, stage);
+      if (state === 'force_stopped') break;
+      if (!ok) {
+        log('❌ 입력 실패, 건너뜀');
+        runStats.skipped.push({ num: displayNum, id: item.id, memo: item.memo });
+        progress(displayNum, totalOriginal);
+        continue;
+      }
+
+      const finalText = await getEditorText();
+      log(`📄 확인: "${finalText.substring(0, 60)}${finalText.length > 60 ? '...' : ''}"`);
+
+      // 2) 사용자 클릭 대기
+      const beforeIds = getCurrentTileIds();
+      showWaitOverlay(displayNum, totalOriginal, item);
+      state = 'waiting_user';
+      log('⏸️ Generate 버튼을 직접 눌러주세요...');
+
+      const newTileIds = await waitForUserGenerate(beforeIds);
+      removeWaitOverlay();
+
+      if (state === 'stopped' || state === 'force_stopped') break;
+      if (!newTileIds) {
+        log('⏱️ 사용자 클릭 대기 타임아웃 (20분) — 자동화를 정지합니다');
+        runStats.stopReason = 'user_timeout';
+        state = 'stopped';
+        break;
+      }
+
+      state = 'running';
+      log(`✨ Generate 감지! 새 타일 ${newTileIds.length}개 (예상 ${expectedImageCount}장)`);
+
+      // 3) 생성 완료 대기 (최대 10분)
+      const { results, timedOut, forced } = await waitForTilesComplete(newTileIds, expectedImageCount);
+      if (forced || state === 'force_stopped') break;
+      const urls = Object.values(results);
+
+      // ── 판정 ──
+      if (urls.length === 0) {
+        // 한 장도 생성 안 됨 → 생성 실패
+        runStats.consecutiveFails += 1;
+        log(`⚠️ 생성 실패 (10분간 이미지 없음) — 연속 실패 ${runStats.consecutiveFails}회`);
+
+        if (runStats.consecutiveFails >= 2) {
+          // 연속 2회 실패 → 일일 한도 추정 → 전체 중지
+          log('🛑 연속 2회 생성 실패 — 일일 생성 한도로 추정, 자동화를 중단합니다');
+          runStats.skipped.push({ num: displayNum, id: item.id, memo: item.memo });
+          runStats.stopReason = 'daily_limit';
+          state = 'stopped';
+          break;
+        } else {
+          // 첫 실패 → 건너뛰고 다음 프롬프트 재시도
+          log('⏭️ 이 프롬프트를 건너뛰고 다음으로 진행합니다 (정책 문제 또는 일시적 오류 추정)');
+          runStats.skipped.push({ num: displayNum, id: item.id, memo: item.memo });
+          progress(displayNum, totalOriginal);
+          continue;
+        }
+      }
+
+      // 최소 1장 성공 → 연속 실패 카운터 리셋
+      runStats.consecutiveFails = 0;
+
+      // 4) 다운로드 (받은 것만)
+      state = 'downloading';
+      await downloadResults(urls, item);
+      state = 'running';
+
+      // 완료 기록
+      runStats.lastCompletedNum = displayNum;
+      runStats.lastCompletedItem = item;
+      if (urls.length < expectedImageCount) {
+        // 부분 완료
+        runStats.partial.push({
+          num: displayNum, id: item.id, memo: item.memo,
+          got: urls.length, expected: expectedImageCount
+        });
+        log(`⚠️ 부분 완료: ${urls.length}/${expectedImageCount}장만 생성됨`);
+      } else {
+        runStats.completed.push({ num: displayNum, id: item.id, memo: item.memo });
+      }
+
+      progress(displayNum, totalOriginal);
+      await wait(800, 1500);
+    }
+
+    removeWaitOverlay();
+
+    // ── 종료 처리 ──
+    const wasForced = (state === 'force_stopped');
+    const wasUserStop = (state === 'stopped' && !runStats.stopReason);
+    state = 'idle';
+
+    if (wasForced) {
+      runStats.stopReason = 'force_stop';
+    } else if (wasUserStop) {
+      runStats.stopReason = 'user_stop';
+    } else if (!runStats.stopReason) {
+      runStats.stopReason = 'completed';
+    }
+
+    log('\n━━━━━━━━━━━━━━━━━━━━');
+    log(`🎉 ${stage}단계 자동화 종료 (${runStats.stopReason})`);
+    log(`   완료 ${runStats.completed.length} · 부분 ${runStats.partial.length} · 건너뜀 ${runStats.skipped.length}`);
+    log('━━━━━━━━━━━━━━━━━━━━');
+
+    // 종료 안내창 표시
+    showEndOverlay(totalOriginal);
+    done();
+  }
+
+  // ---------- 메시지 핸들러 ----------
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.action === 'ping') {
+      const hasEditor = !!getEditor();
+      sendResponse({ ok: true, hasEditor, state });
+      return true;
+    }
+    if (msg.action === 'start') {
+      prompts  = msg.prompts || [];
+      settings = msg.settings || {};
+      if (prompts.length === 0) {
+        sendResponse({ ok: false, error: '프롬프트 없음' });
+        return true;
+      }
+      runAutomation();
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.action === 'stop') {
+      // 중지 동작 분기:
+      //   - downloading: 다운로드 중이면 마무리 후 종료 ("마무리 중...")
+      //   - 그 외(waiting_user, running 입력 단계): 즉시 중지
+      if (state === 'downloading') {
+        state = 'stopped';
+        log('⏹️ 중지 요청 — 현재 다운로드 마무리 후 종료합니다');
+        sendResponse({ ok: true, finishing: true });
+      } else {
+        state = 'stopped';
+        removeWaitOverlay();
+        log('⏹️ 중지 요청 — 자동화를 정지합니다');
+        sendResponse({ ok: true, finishing: false });
+      }
+      return true;
+    }
+    if (msg.action === 'forceStop') {
+      // 강제 종료: 어떤 상태든 즉시 중단
+      state = 'force_stopped';
+      removeWaitOverlay();
+      log('⛔ 강제 종료 — 모든 작업을 즉시 중단합니다');
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.action === 'getStatus') {
+      sendResponse({ ok: true, state, finishing: (state === 'downloading') });
+      return true;
+    }
+    if (msg.action === 'closeEndOverlay') {
+      removeEndOverlay();
+      sendResponse({ ok: true });
+      return true;
+    }
+    return false;
+  });
+
+  // 초기 핑
+  setTimeout(async () => {
+    const r = await callBridge('ping', {}, 1000);
+    if (r.ok) {
+      console.log('[FlowHelper]', `✅ 준비됨 (에디터: ${r.hasEditor ? 'OK' : '미감지'})`);
+    } else {
+      console.log('[FlowHelper]', '⚠️ page_bridge 통신 실패 — 페이지 새로고침 필요');
+    }
+  }, 1000);
+})();

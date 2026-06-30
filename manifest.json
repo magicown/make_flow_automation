@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Flow Helper",
+  "version": "8.0.0",
+  "description": "Google Flow 이미지 생성 보조 도구 (개인용)",
+  "permissions": [
+    "storage",
+    "downloads",
+    "sidePanel",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://labs.google/*"
+  ],
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Flow Helper 열기"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://labs.google/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://labs.google/*"],
+      "js": ["page_bridge.js"],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    }
+  ]
+}
