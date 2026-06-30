@@ -819,11 +819,23 @@
                slowdown: 1, cooldownTier: 0, episodes: 0, inEpisode: false };
   }
 
-  // ====== 차단 신호 감지 (다중) ======
+  // ====== 차단 신호 감지 (오탐 방지: '실제로 보이는' 경고/챌린지만) ======
+  //   - 페이지 전체 텍스트가 아니라 '보이는 경고/대화상자'에서만 강한 문구를 찾는다
+  //   - 항상 깔려있는 invisible reCAPTCHA는 무시하고, 실제 풀어야 하는 챌린지(bframe)만 캡차로 인정
+  //   - 진짜 차단의 1차 신호는 '연속 0장 생성'(행동 기반)이며, 이건 메인 루프에서 처리
+  const STRONG_BLOCK = ['unusual activity', 'suspicious activity', 'automated', '자동화된', '비정상적인 활동', '이상 활동이 감지', '비정상적인 트래픽'];
   function detectBlockSignals() {
-    const t = (document.body.innerText || '').toLowerCase();
-    const textFlag = /unusual activity|rate limit|try again later|too many requests|quota exceeded|verify (it'?s )?you|이상\s*활동|비정상적인 활동|일시적으로|잠시 후 다시|생성 한도/.test(t);
-    const captcha = !!document.querySelector('iframe[src*="recaptcha"],iframe[src*="captcha"],iframe[title*="captcha" i],div.g-recaptcha,div[id*="captcha" i]');
+    let textFlag = false;
+    const banners = document.querySelectorAll('[role="alert"],[role="alertdialog"],[aria-live="assertive"]');
+    for (const b of banners) {
+      if (!isVisible(b)) continue;
+      const tx = (b.innerText || '').toLowerCase();
+      if (STRONG_BLOCK.some(s => tx.includes(s.toLowerCase()))) { textFlag = true; break; }
+    }
+    // 실제 캡차 '챌린지'(풀어야 하는 팝업)만 — 안 보이는 invisible recaptcha는 제외
+    let captcha = false;
+    const ch = document.querySelector('iframe[src*="bframe"],iframe[title*="recaptcha challenge" i]');
+    if (ch && isVisible(ch)) captcha = true;
     return { blocked: textFlag || captcha, textFlag, captcha };
   }
   function detectBlocked() { return detectBlockSignals().blocked; }
