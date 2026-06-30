@@ -1240,35 +1240,15 @@
           continue;   // 단일 실패 → 같은 항목 재시도(일시적 오류 추정)
         }
 
-        // 생성 성공 → 원장에 기록(다운로드 전이라도 '생성됨')
+        // 생성 성공 → 원장 기록 + 원래(v8.0) 방식으로 다운로드 (chrome.downloads, 이미지 src)
         ledgerSet(ledgerKey(item), { gen: true });
-        // 원본 다운로드. 실패 시 '같은 타일'로 다운로드만 재시도(재생성 아님)
         runStats.consecutiveFails = 0;
         state = 'downloading';
-        const tids = Object.keys(results);
-        let dlAll = true;
-        for (let k = 0; k < tids.length; k++) {
-          const base = buildFilenameBase(item, k, tids.length);
-          let dlok = false;
-          for (let da = 1; da <= 3 && !dlok; da++) {
-            if (state === 'force_stopped') break;
-            await behaviorNoise();               // 다운로드 전 행동 노이즈
-            dlok = await downloadViaMenu(tids[k], base);
-            if (!dlok && da < 3) { log(`⤵️ 다운로드 재시도 ${da + 1}/3 (같은 이미지 — 재생성 아님)`); await wait(1500, 3000); }
-          }
-          if (!dlok) dlAll = false;
-          await wait(800, 1500);
-        }
+        await behaviorNoise();                 // 다운로드 전 행동 노이즈
+        await downloadResults(urls, item);
         state = 'running';
 
-        if (!dlAll) {
-          // 생성은 됐으나 다운로드 실패 → 완료로 치지 않음. 단, 재생성도 안 함(Flow 중복 방지)
-          log(`⛔ [${displayNum}] 생성됐지만 다운로드 실패 — 미완료(재생성 안 함). 메뉴 셀렉터 점검 필요`);
-          dlFailed = true;
-          break;   // 이 항목 종료(재생성 X)
-        }
-
-        // 다운로드까지 성공해야 '완료' 기록 (원장에도 dl:true)
+        // 완료 기록 (원장 dl:true)
         ledgerSet(ledgerKey(item), { gen: true, dl: true });
         runStats.lastCompletedNum = displayNum;
         runStats.lastCompletedItem = item;
