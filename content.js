@@ -838,11 +838,29 @@
     return items.length ? items.join(' | ') : '(보이는 메뉴항목 없음)';
   }
 
+  // 화면의 보이는 버튼/메뉴 구조 진단 덤프 (셀렉터 파악용)
+  function dumpDownloadDebug() {
+    const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const btns = [...document.querySelectorAll('button')].filter(vis).map(b => {
+      const al = (b.getAttribute('aria-label') || '').trim().slice(0, 22);
+      const ic = (b.querySelector('i')?.textContent || '').trim().slice(0, 16);
+      const hp = b.getAttribute('aria-haspopup') || '';
+      return (al || ic || '·') + (hp ? `{${hp}}` : '');
+    });
+    const uniq = [...new Set(btns)].slice(0, 45);
+    const menus = document.querySelectorAll('[role="menu"]').length;
+    const mitems = document.querySelectorAll('[role="menuitem"]').length;
+    const links = [...document.querySelectorAll('a[download],a[href*="download"]')].length;
+    return `menu=${menus} menuitem=${mitems} a[download]=${links} | 버튼들: ${uniq.join(' , ')}`;
+  }
+
   // 한 타일을 원본 다운로드로 저장 → 성공 true
   async function downloadViaMenu(tileId, base) {
     try { await chrome.runtime.sendMessage({ type: 'setExpectedDownload', base }); } catch (e) {}
-    if (!(await clickMoreFor(tileId))) { log('⚠️ ⋮(More) 버튼 못 찾음'); return false; }
-    await sleep(700);
+    log('🔧 다운로드 전 화면 진단: ' + dumpDownloadDebug());   // ← 실제 버튼 구조 파악용
+    if (!(await clickMoreFor(tileId))) { log('⚠️ ⋮(More) 버튼 못 찾음 — ' + dumpDownloadDebug()); return false; }
+    await sleep(800);
+    log('🔧 ⋮ 클릭 후: ' + dumpDownloadDebug());
     // 'Download'(포함 매칭) — 아이콘텍스트가 붙어있어도 잡히게
     if (!(await clickMenuItem(/download|다운로드|내려받기|저장/i))) {
       log('⚠️ Download 메뉴 없음 — 현재 항목: ' + dumpMenuItems());
