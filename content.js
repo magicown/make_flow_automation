@@ -22,6 +22,10 @@
 //   - v8.2.1: 차단 오탐 제거(invisible reCAPTCHA 오인 → 보이는 챌린지/경고만)
 //   - v8.2.2: 표시 이미지(JPEG) 대신 Flow 원본 다운로드(⋮→Download→Original size).
 //             onDeterminingFilename으로 파일명 지정(원본 확장자 유지, jfif→jpg)
+//   - v8.2.3: Download/Original size 메뉴 매칭 완화(포함) + 실패시 메뉴항목 로그
+//   - v8.2.4: 다운로드 실패시 같은 타일 재시도(재생성X)+완료는 다운로드 성공시만(중복 방지)
+//   - v8.3.0: 생성 원장(chrome.storage 영속) — 우리가 만든 걸 직접 기록해 중복 방지.
+//             스킵 판단 = 다운로드 파일 OR 원장(dl). 원장 초기화 버튼.
 // ============================================================
 (function() {
   if (window.__FLOW_HELPER_LOADED__) {
@@ -919,15 +923,29 @@
   }
   function detectBlocked() { return detectBlockSignals().blocked; }
 
-  // ====== 이미 저장된 항목 확인 (없는 것만 생성) ======
+  // ====== 생성 원장 (chrome.storage 영속) — 우리가 만든 걸 직접 기록해 중복 방지 ======
+  //   key = "폴더/이름", value = { gen:생성됨, dl:다운로드됨, ts }
+  let ledger = {};
+  function ledgerInit() { return new Promise(r => chrome.storage.local.get(['fh_ledger'], o => { ledger = o.fh_ledger || {}; r(); })); }
+  function ledgerPersist() { try { chrome.storage.local.set({ fh_ledger: ledger }); } catch (e) {} }
+  function ledgerKey(item) { return buildFilenameBase(item, 0, 1); }   // 폴더/이름
+  function ledgerSet(key, patch) {
+    ledger[key] = Object.assign({ gen: false, dl: false }, ledger[key], patch, { ts: Date.now() });
+    ledgerPersist();
+  }
+
+  // ====== 이미 저장된 항목 확인 (원장 + 다운로드 기록 둘 다) ======
   async function alreadySaved(item) {
+    const key = ledgerKey(item);
+    if (ledger[key] && ledger[key].dl) return true;                 // 원장: 다운로드 완료 기록 (기록 지워져도 유지)
     const folder = sanitize(settings.folderName || 'flow_output');
     const memo = sanitize(item.memo) || sanitize(item.id);
     if (!memo) return false;
     try {
       const r = await chrome.runtime.sendMessage({ type: 'checkExists', folder, memo });
-      return !!(r && r.exists);
-    } catch (e) { return false; }
+      if (r && r.exists) { ledgerSet(key, { dl: true }); return true; }   // 디스크에 있으면 원장에도 기록
+    } catch (e) {}
+    return false;
   }
 
   // 중지 가능한 긴 대기
@@ -1086,6 +1104,7 @@
     state = 'running';
     resetRunStats();
     resetSafety();
+    await ledgerInit();   // 생성 원장 로드
     const stage = settings.stage || 1;
     const expectedImageCount = settings.expectedImageCount || 1;       // 기본 1장
     const totalOriginal = settings.totalOriginal || prompts.length;
@@ -1203,7 +1222,9 @@
           continue;   // 단일 실패 → 같은 항목 재시도(일시적 오류 추정)
         }
 
-        // 생성 성공 → 원본 다운로드. 실패 시 '같은 타일'로 다운로드만 재시도(재생성 아님)
+        // 생성 성공 → 원장에 기록(다운로드 전이라도 '생성됨')
+        ledgerSet(ledgerKey(item), { gen: true });
+        // 원본 다운로드. 실패 시 '같은 타일'로 다운로드만 재시도(재생성 아님)
         runStats.consecutiveFails = 0;
         state = 'downloading';
         const tids = Object.keys(results);
@@ -1229,7 +1250,8 @@
           break;   // 이 항목 종료(재생성 X)
         }
 
-        // 다운로드까지 성공해야 '완료' 기록
+        // 다운로드까지 성공해야 '완료' 기록 (원장에도 dl:true)
+        ledgerSet(ledgerKey(item), { gen: true, dl: true });
         runStats.lastCompletedNum = displayNum;
         runStats.lastCompletedItem = item;
         runStats.completed.push({ num: displayNum, id: item.id, memo: item.memo });

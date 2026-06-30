@@ -437,6 +437,14 @@ $('stop2').addEventListener('click',  () => stopStage(2));
 $('reset1').addEventListener('click', () => resetStage(1));
 $('reset2').addEventListener('click', () => resetStage(2));
 
+// 생성 원장 초기화 (파일을 지우고 다시 만들 때)
+const clearLedgerBtn = $('clearLedger');
+if (clearLedgerBtn) clearLedgerBtn.addEventListener('click', () => {
+  if (confirm('생성 원장을 초기화할까요?\n(이미 만든 것으로 표시된 기록이 지워집니다.\n디스크에 파일이 없으면 다음 실행 때 다시 생성합니다.)')) {
+    chrome.storage.local.remove('fh_ledger', () => alert('생성 원장을 초기화했습니다.'));
+  }
+});
+
 // ---------- content.js 메시지 수신 ----------
 // 현재 활성 탭(어느 stage에 표시할지)을 추적하기 어렵기 때문에,
 // content.js가 stage 정보를 메시지에 함께 보내도록 함
