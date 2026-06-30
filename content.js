@@ -12,6 +12,9 @@
 //   - v7.1: 타이핑 15~35ms로 안정화(누락 방지) + 끝부분 잉여 검증을 내용 비교 방식으로 강화
 //   - v7.2: 타이핑을 beforeinput/input 이벤트 시뮬레이션 방식으로 교체 (멘션 있어도 누락 없음)
 //   - v8.0: 생성실패 자동 건너뛰기/연속실패 중지, 강제종료, 옛이미지 오다운로드 방지, 종료 안내창
+//   - v8.1: ①기본 1장(x1) ②생성감지 세분화(완료/0장/차단) + 차단(이상활동·한도) 감지
+//           ③항목당 자동 재시도 max_item_attempts=3(30~90초 대기) + 타임아웃 x1=6분
+//           ④이미 저장된 파일 패스(chrome.downloads.search, 폴더경로 포함 매칭) — 없는 것만 생성
 // ============================================================
 (function() {
   if (window.__FLOW_HELPER_LOADED__) {
@@ -723,6 +726,10 @@
       if (state === 'force_stopped') {
         return { results, timedOut: false, forced: true };
       }
+      // 차단(한도/이상활동) 감지 시 즉시 빠짐
+      if (detectBlocked()) {
+        return { results, timedOut: false, blocked: true };
+      }
 
       let allDone = true;
       for (const tid of tileIds) {
@@ -790,7 +797,33 @@
     }
   }
 
-  // ---------- 메인 루프 ----------
+  // ---------- 차단(한도/이상활동) 감지 ----------
+  function detectBlocked() {
+    const t = (document.body.innerText || '').toLowerCase();
+    return /unusual activity|rate limit|try again later|too many requests|quota exceeded|일시적으로|잠시 후 다시|생성 한도|비정상적인/.test(t);
+  }
+
+  // ---------- 이미 저장된 항목 확인 (없는 것만 생성) ----------
+  async function alreadySaved(item) {
+    const folder = sanitize(settings.folderName || 'flow_output');
+    const memo = sanitize(item.memo) || sanitize(item.id);
+    if (!memo) return false;
+    try {
+      const r = await chrome.runtime.sendMessage({ type: 'checkExists', folder, memo });
+      return !!(r && r.exists);
+    } catch (e) { return false; }
+  }
+
+  // 중지 가능한 긴 대기
+  async function interruptibleWait(ms) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (state === 'stopped' || state === 'force_stopped') return;
+      await sleep(500);
+    }
+  }
+
+  // ---------- 메인 루프 (v8.1) ----------
   async function runAutomation() {
     if (state === 'running' || state === 'waiting_user' || state === 'downloading') {
       log('⚠️ 이미 실행 중');
@@ -799,110 +832,133 @@
     state = 'running';
     resetRunStats();
     const stage = settings.stage || 1;
-    const expectedImageCount = settings.expectedImageCount || 2;
+    const expectedImageCount = settings.expectedImageCount || 1;       // v8.1: 기본 1장
     const totalOriginal = settings.totalOriginal || prompts.length;
     const startNum = settings.startNum || 1;
+    const maxItemAttempts = settings.maxItemAttempts || 3;             // 항목당 자동 재시도(re-make)
+    const genTimeoutMs = (settings.genTimeoutMin || 6) * 60 * 1000;    // x1 기본 6분
 
-    // 시작 시점에 이미 화면에 있던 이미지 src 기록 (옛 이미지 오다운로드 방지)
     runStats.knownSrcsAtStart = collectAllImageSrcs();
 
     log('━━━━━━━━━━━━━━━━━━━━');
-    log(`▶ ${stage}단계 자동화 시작`);
+    log(`▶ ${stage}단계 자동화 시작 (v8.1)`);
     log(`   대상: ${prompts.length}개 (전체 ${totalOriginal}개 중 ${startNum}번부터)`);
-    log(`   장당 ${expectedImageCount}장 예상`);
+    log(`   장당 ${expectedImageCount}장 · 항목당 최대 ${maxItemAttempts}회 재시도 · 타임아웃 ${genTimeoutMs/60000}분`);
     log(`📁 저장 폴더: Downloads/${settings.folderName}/`);
-    log(`   (시작 시점 기존 이미지 ${runStats.knownSrcsAtStart.size}개 기록 — 재다운로드 방지)`);
+
+    // 0) 이미 저장된 항목 사전 분류 (없는 것만 생성)
+    log('🔎 기존 저장본 확인 중...');
+    const plan = [];
+    let skipCount = 0;
+    for (const item of prompts) {
+      const exists = await alreadySaved(item);
+      plan.push({ item, skip: exists });
+      if (exists) skipCount++;
+    }
+    log(`📂 이미 있음 ${skipCount}개 건너뜀 · ${plan.length - skipCount}건 생성 시작`);
     log('━━━━━━━━━━━━━━━━━━━━');
 
-    for (let i = 0; i < prompts.length; i++) {
+    for (let i = 0; i < plan.length; i++) {
       if (state === 'stopped' || state === 'force_stopped') break;
-      const item = prompts[i];
+      const { item, skip } = plan[i];
       const displayNum = (item.originalIndex !== undefined ? item.originalIndex : i) + 1;
 
-      log(`\n[${displayNum}/${totalOriginal}] ${item.id} | ${item.memo}`);
-
-      // 1) 프롬프트 입력
-      const ok = await inputPrompt(item.prompt, stage);
-      if (state === 'force_stopped') break;
-      if (!ok) {
-        log('❌ 입력 실패, 건너뜀');
-        runStats.skipped.push({ num: displayNum, id: item.id, memo: item.memo });
+      // 이미 있음 → 즉시 건너뜀 (무거운 DOM 제어 생략)
+      if (skip) {
+        log(`⏭️ [${displayNum}/${totalOriginal}] 이미 있음 — 건너뜀: ${item.memo}`);
+        runStats.completed.push({ num: displayNum, id: item.id, memo: item.memo, preexisting: true });
+        runStats.lastCompletedNum = displayNum;
         progress(displayNum, totalOriginal);
         continue;
       }
 
-      const finalText = await getEditorText();
-      log(`📄 확인: "${finalText.substring(0, 60)}${finalText.length > 60 ? '...' : ''}"`);
+      log(`\n[${displayNum}/${totalOriginal}] ${item.id} | ${item.memo}`);
 
-      // 2) 사용자 클릭 대기
-      const beforeIds = getCurrentTileIds();
-      showWaitOverlay(displayNum, totalOriginal, item);
-      state = 'waiting_user';
-      log('⏸️ Generate 버튼을 직접 눌러주세요...');
+      // ── 항목 단위 재시도 (re-make) ──
+      let success = false;
+      for (let attempt = 1; attempt <= maxItemAttempts; attempt++) {
+        if (state === 'stopped' || state === 'force_stopped') break;
 
-      const newTileIds = await waitForUserGenerate(beforeIds);
-      removeWaitOverlay();
+        if (attempt > 1) {
+          const w = Math.round(rand(30000, 90000));
+          log(`🔁 재시도 ${attempt}/${maxItemAttempts} — ${Math.round(w / 1000)}초 대기 후`);
+          await interruptibleWait(w);
+          if (state === 'stopped' || state === 'force_stopped') break;
+        }
 
-      if (state === 'stopped' || state === 'force_stopped') break;
-      if (!newTileIds) {
-        log('⏱️ 사용자 클릭 대기 타임아웃 (20분) — 자동화를 정지합니다');
-        runStats.stopReason = 'user_timeout';
-        state = 'stopped';
-        break;
-      }
-
-      state = 'running';
-      log(`✨ Generate 감지! 새 타일 ${newTileIds.length}개 (예상 ${expectedImageCount}장)`);
-
-      // 3) 생성 완료 대기 (최대 10분)
-      const { results, timedOut, forced } = await waitForTilesComplete(newTileIds, expectedImageCount);
-      if (forced || state === 'force_stopped') break;
-      const urls = Object.values(results);
-
-      // ── 판정 ──
-      if (urls.length === 0) {
-        // 한 장도 생성 안 됨 → 생성 실패
-        runStats.consecutiveFails += 1;
-        log(`⚠️ 생성 실패 (10분간 이미지 없음) — 연속 실패 ${runStats.consecutiveFails}회`);
-
-        if (runStats.consecutiveFails >= 2) {
-          // 연속 2회 실패 → 일일 한도 추정 → 전체 중지
-          log('🛑 연속 2회 생성 실패 — 일일 생성 한도로 추정, 자동화를 중단합니다');
-          runStats.skipped.push({ num: displayNum, id: item.id, memo: item.memo });
+        // 차단 사전 체크
+        if (detectBlocked()) {
+          log('🛑 이상활동/한도 감지 — 중단합니다');
           runStats.stopReason = 'daily_limit';
           state = 'stopped';
           break;
-        } else {
-          // 첫 실패 → 건너뛰고 다음 프롬프트 재시도
-          log('⏭️ 이 프롬프트를 건너뛰고 다음으로 진행합니다 (정책 문제 또는 일시적 오류 추정)');
-          runStats.skipped.push({ num: displayNum, id: item.id, memo: item.memo });
-          progress(displayNum, totalOriginal);
-          continue;
         }
-      }
 
-      // 최소 1장 성공 → 연속 실패 카운터 리셋
-      runStats.consecutiveFails = 0;
+        // 1) 프롬프트 입력 (stage2면 @[에셋] 첨부 포함)
+        const ok = await inputPrompt(item.prompt, stage);
+        if (state === 'force_stopped') break;
+        if (!ok) { log('❌ 입력 실패 — 재시도'); continue; }
+        const finalText = await getEditorText();
+        log(`📄 확인: "${finalText.substring(0, 50)}${finalText.length > 50 ? '...' : ''}"`);
 
-      // 4) 다운로드 (받은 것만)
-      state = 'downloading';
-      await downloadResults(urls, item);
-      state = 'running';
+        // 2) 사용자 Generate 클릭 대기
+        const beforeIds = getCurrentTileIds();
+        showWaitOverlay(displayNum, totalOriginal, item);
+        state = 'waiting_user';
+        log('⏸️ Generate 버튼을 직접 눌러주세요...');
+        const newTileIds = await waitForUserGenerate(beforeIds);
+        removeWaitOverlay();
+        if (state === 'stopped' || state === 'force_stopped') break;
+        if (!newTileIds) {
+          log('⏱️ 클릭 대기 타임아웃 (20분) — 정지');
+          runStats.stopReason = 'user_timeout';
+          state = 'stopped';
+          break;
+        }
+        state = 'running';
+        log(`✨ Generate 감지! 새 타일 ${newTileIds.length}개`);
 
-      // 완료 기록
-      runStats.lastCompletedNum = displayNum;
-      runStats.lastCompletedItem = item;
-      if (urls.length < expectedImageCount) {
-        // 부분 완료
-        runStats.partial.push({
-          num: displayNum, id: item.id, memo: item.memo,
-          got: urls.length, expected: expectedImageCount
-        });
-        log(`⚠️ 부분 완료: ${urls.length}/${expectedImageCount}장만 생성됨`);
-      } else {
+        // 3) 생성 완료 대기 (x1 기본 6분) — 완료/0장/차단 세분
+        const { results, timedOut, forced, blocked } =
+          await waitForTilesComplete(newTileIds, expectedImageCount, genTimeoutMs);
+        if (forced || state === 'force_stopped') break;
+        const urls = Object.values(results);
+
+        if (blocked) {
+          log('🛑 생성 중 이상활동/한도 감지 — 중단');
+          runStats.stopReason = 'daily_limit';
+          state = 'stopped';
+          break;
+        }
+
+        if (urls.length === 0) {
+          runStats.consecutiveFails += 1;
+          log(`⚠️ 0장 생성 (${timedOut ? '타임아웃' : '실패'}) — 연속 실패 ${runStats.consecutiveFails}`);
+          if (runStats.consecutiveFails >= 3 || detectBlocked()) {
+            log('🛑 연속 3회/차단 — 한도 추정, 중단 (다시 시작하면 빠진 것만 재시도)');
+            runStats.stopReason = 'daily_limit';
+            state = 'stopped';
+            break;
+          }
+          continue;   // 같은 항목 재시도
+        }
+
+        // 성공 → 다운로드
+        runStats.consecutiveFails = 0;
+        state = 'downloading';
+        await downloadResults(urls, item);
+        state = 'running';
+        runStats.lastCompletedNum = displayNum;
+        runStats.lastCompletedItem = item;
         runStats.completed.push({ num: displayNum, id: item.id, memo: item.memo });
+        success = true;
+        break;
       }
 
+      if (!success && state === 'running') {
+        log(`⏭️ [${displayNum}] ${maxItemAttempts}회 모두 실패 — 건너뜀 (재실행 시 다시 시도)`);
+        runStats.skipped.push({ num: displayNum, id: item.id, memo: item.memo });
+      }
       progress(displayNum, totalOriginal);
       await wait(800, 1500);
     }
@@ -913,21 +969,15 @@
     const wasForced = (state === 'force_stopped');
     const wasUserStop = (state === 'stopped' && !runStats.stopReason);
     state = 'idle';
-
-    if (wasForced) {
-      runStats.stopReason = 'force_stop';
-    } else if (wasUserStop) {
-      runStats.stopReason = 'user_stop';
-    } else if (!runStats.stopReason) {
-      runStats.stopReason = 'completed';
-    }
+    if (wasForced) runStats.stopReason = 'force_stop';
+    else if (wasUserStop) runStats.stopReason = 'user_stop';
+    else if (!runStats.stopReason) runStats.stopReason = 'completed';
 
     log('\n━━━━━━━━━━━━━━━━━━━━');
-    log(`🎉 ${stage}단계 자동화 종료 (${runStats.stopReason})`);
-    log(`   완료 ${runStats.completed.length} · 부분 ${runStats.partial.length} · 건너뜀 ${runStats.skipped.length}`);
+    log(`🎉 ${stage}단계 종료 (${runStats.stopReason})`);
+    log(`   완료 ${runStats.completed.length} · 건너뜀(실패) ${runStats.skipped.length}`);
     log('━━━━━━━━━━━━━━━━━━━━');
 
-    // 종료 안내창 표시
     showEndOverlay(totalOriginal);
     done();
   }

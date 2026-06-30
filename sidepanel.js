@@ -18,7 +18,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
 
 // ---------- 수량 버튼 ----------
 // 각 stage별로 현재 선택값을 메모리에 보관 (UI 클릭 시 갱신, 저장 시 사용)
-const qtyState = { 1: 2, 2: 2 };
+const qtyState = { 1: 1, 2: 1 };
 
 document.querySelectorAll('.qty-btns').forEach(group => {
   const stage = parseInt(group.dataset.stage);
@@ -51,8 +51,8 @@ chrome.storage.local.get(
     $('folder2').value   = data.folder2   || '02_본편';
     $('startNum1').value = data.startNum1 || '001';
     $('startNum2').value = data.startNum2 || '001';
-    setQty(1, data.qty1 || 2);
-    setQty(2, data.qty2 || 2);
+    setQty(1, data.qty1 || 1);
+    setQty(2, data.qty2 || 1);
     updateCount(1);
     updateCount(2);
   }
