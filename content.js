@@ -19,6 +19,9 @@
 //           즉시재개/쿨다운자동재개/오늘중단) ③점증 쿨다운 프로브 30→120→360분(지터)·소진시 종료
 //           ④복구 후 속도 절감(휴식 x2) ⑤예방: 시간당/하루 캡·N개마다 롱레스트·마라톤금지·행동노이즈
 //           ⑥세션 2회 차단 시 그날 종료
+//   - v8.2.1: 차단 오탐 제거(invisible reCAPTCHA 오인 → 보이는 챌린지/경고만)
+//   - v8.2.2: 표시 이미지(JPEG) 대신 Flow 원본 다운로드(⋮→Download→Original size).
+//             onDeterminingFilename으로 파일명 지정(원본 확장자 유지, jfif→jpg)
 // ============================================================
 (function() {
   if (window.__FLOW_HELPER_LOADED__) {
@@ -777,6 +780,64 @@
     const suffix = total > 1 ? `_${subIndex + 1}` : '';
     return `${folder}/${memo}${suffix}.png`;
   }
+  // 확장자 없는 파일명 베이스 (원본 다운로드는 실제 확장자를 background가 붙임)
+  function buildFilenameBase(item, subIndex, total) {
+    const folder = sanitize(settings.folderName || 'flow_output');
+    const memo = sanitize(item.memo) || sanitize(item.id) || `image_${Date.now()}`;
+    const suffix = total > 1 ? `_${subIndex + 1}` : '';
+    return `${folder}/${memo}${suffix}`;
+  }
+
+  // ====== 원본 다운로드 (Flow ⋮More → Download → Original size) ======
+  function tileEls(tileId) { return [...document.querySelectorAll(`div[data-tile-id="${tileId}"]`)]; }
+
+  async function clickMoreFor(tileId) {
+    const tiles = tileEls(tileId);
+    for (const tile of tiles) {
+      const img = tile.querySelector('img');
+      if (img) { // 컨트롤 노출용 hover
+        img.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        tile.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        tile.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+        await sleep(400);
+      }
+      const more = [...tile.querySelectorAll('button[aria-haspopup="menu"]')].find(b => {
+        const ic = b.querySelector('i'); return ic && ic.textContent.trim().includes('more_vert') && isVisible(b);
+      });
+      if (more) { more.click(); return true; }
+    }
+    // 폴백: 화면의 보이는 more_vert 아무거나
+    const more = [...document.querySelectorAll('button[aria-haspopup="menu"]')].find(b => {
+      const ic = b.querySelector('i'); return ic && ic.textContent.includes('more_vert') && isVisible(b);
+    });
+    if (more) { more.click(); return true; }
+    return false;
+  }
+
+  async function clickMenuItem(re, timeoutMs = 4000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const it = [...document.querySelectorAll('[role="menuitem"]')]
+        .find(m => isVisible(m) && re.test((m.innerText || m.textContent || '')));
+      if (it) { it.click(); return true; }
+      await sleep(200);
+    }
+    return false;
+  }
+
+  // 한 타일을 원본 다운로드로 저장 → 성공 true
+  async function downloadViaMenu(tileId, base) {
+    try { await chrome.runtime.sendMessage({ type: 'setExpectedDownload', base }); } catch (e) {}
+    if (!(await clickMoreFor(tileId))) { log('⚠️ ⋮(More) 버튼 못 찾음'); return false; }
+    await sleep(500);
+    if (!(await clickMenuItem(/^\s*download\s*$|다운로드/i))) { log('⚠️ Download 메뉴 없음'); try { document.body.click(); } catch(e){} return false; }
+    await sleep(600);
+    // 크기 옵션(1K Original size / 원본 크기 등)
+    if (!(await clickMenuItem(/original size|원본/i))) { log('⚠️ Original size 옵션 못 찾음'); try { document.body.click(); } catch(e){} return false; }
+    await sleep(1800);  // 다운로드 트리거 대기
+    log(`📥 원본 저장 요청: ${base}.*`);
+    return true;
+  }
 
   // ---------- 다운로드 ----------
   async function downloadResults(imgUrls, item) {
@@ -1124,11 +1185,17 @@
           continue;   // 단일 실패 → 같은 항목 재시도(일시적 오류 추정)
         }
 
-        // 성공 → 다운로드
+        // 성공 → 원본 다운로드 (Flow ⋮→Download→Original size)
         runStats.consecutiveFails = 0;
         state = 'downloading';
         await behaviorNoise();                 // 다운로드 전 행동 노이즈
-        await downloadResults(urls, item);
+        const tids = Object.keys(results);
+        for (let k = 0; k < tids.length; k++) {
+          const base = buildFilenameBase(item, k, tids.length);
+          const ok2 = await downloadViaMenu(tids[k], base);
+          if (!ok2) log('⚠️ 원본 다운로드 실패(메뉴 셀렉터) — 재시도/재실행에서 다시');
+          await wait(800, 1500);
+        }
         state = 'running';
         runStats.lastCompletedNum = displayNum;
         runStats.lastCompletedItem = item;

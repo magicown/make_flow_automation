@@ -1,5 +1,10 @@
 # 변경 이력 — Flow Helper (야담 Flow 생성 도우미)
 
+## [8.2.2] - 2026-06-30
+### 변경 — 원본 다운로드 (jfif/저화질 문제 해결)
+- 표시용 이미지(`<img>` src, JPEG 미리보기)를 직접 받던 것을 **Flow의 ⋮ More → Download → Original size**(진짜 원본)로 변경. 화질·포맷 정확.
+- `chrome.downloads.onDeterminingFilename`으로 Flow가 일으키는 다운로드의 저장 이름을 **{폴더}/{파일명}.{원본확장자}** 로 지정. **`.jfif`는 `.jpg`로 정규화.**
+
 ## [8.2.1] - 2026-06-30
 ### 수정 — 차단 오탐(false positive) 제거
 - 캡차 감지가 항상 깔려있는 **invisible reCAPTCHA**(백그라운드 위험점수용)를 "차단"으로 오인하던 문제 수정 → **실제 풀어야 하는 챌린지(bframe, 보이는 것)만** 캡차로 인정.
