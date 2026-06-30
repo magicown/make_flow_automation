@@ -15,6 +15,10 @@
 //   - v8.1: ①기본 1장(x1) ②생성감지 세분화(완료/0장/차단) + 차단(이상활동·한도) 감지
 //           ③항목당 자동 재시도 max_item_attempts=3(30~90초 대기) + 타임아웃 x1=6분
 //           ④이미 저장된 파일 패스(chrome.downloads.search, 폴더경로 포함 매칭) — 없는 것만 생성
+//   - v8.2: 봇감지 안전모드 — ①다중신호 감지(텍스트+캡차) ②차단시 정지+복구 오버레이(3버튼:
+//           즉시재개/쿨다운자동재개/오늘중단) ③점증 쿨다운 프로브 30→120→360분(지터)·소진시 종료
+//           ④복구 후 속도 절감(휴식 x2) ⑤예방: 시간당/하루 캡·N개마다 롱레스트·마라톤금지·행동노이즈
+//           ⑥세션 2회 차단 시 그날 종료
 // ============================================================
 (function() {
   if (window.__FLOW_HELPER_LOADED__) {
@@ -797,13 +801,34 @@
     }
   }
 
-  // ---------- 차단(한도/이상활동) 감지 ----------
-  function detectBlocked() {
-    const t = (document.body.innerText || '').toLowerCase();
-    return /unusual activity|rate limit|try again later|too many requests|quota exceeded|일시적으로|잠시 후 다시|생성 한도|비정상적인/.test(t);
+  // ====== 안전(봇 회피) 설정 — 코드 상단 상수 ======
+  const SAFETY = {
+    cooldownsMin: [30, 120, 360],   // 점증 쿨다운: 30분 → 2시간 → 6시간
+    cooldownJitter: 0.15,           // ±15% 지터(규칙성 제거)
+    hourlyCap: 10,                  // 시간당 생성 캡
+    dailyCap: 50,                   // 하루 총 캡(날짜별, storage 영속)
+    longRestEvery: 5,               // N개마다 롱레스트
+    longRestMin: [10, 20],          // 롱레스트 분 범위
+    maxSessionMin: 75,              // 연속 N분 후 강제 휴식(마라톤 금지)
+    blockEpisodesStop: 2,           // 세션 내 차단 N회 → 오늘 종료
+    slowdownMax: 4                  // 복구 후 속도 절감 배율 상한
+  };
+  let safety = null;
+  function resetSafety() {
+    safety = { sessionStart: Date.now(), genTimes: [], itemsSinceRest: 0,
+               slowdown: 1, cooldownTier: 0, episodes: 0, inEpisode: false };
   }
 
-  // ---------- 이미 저장된 항목 확인 (없는 것만 생성) ----------
+  // ====== 차단 신호 감지 (다중) ======
+  function detectBlockSignals() {
+    const t = (document.body.innerText || '').toLowerCase();
+    const textFlag = /unusual activity|rate limit|try again later|too many requests|quota exceeded|verify (it'?s )?you|이상\s*활동|비정상적인 활동|일시적으로|잠시 후 다시|생성 한도/.test(t);
+    const captcha = !!document.querySelector('iframe[src*="recaptcha"],iframe[src*="captcha"],iframe[title*="captcha" i],div.g-recaptcha,div[id*="captcha" i]');
+    return { blocked: textFlag || captcha, textFlag, captcha };
+  }
+  function detectBlocked() { return detectBlockSignals().blocked; }
+
+  // ====== 이미 저장된 항목 확인 (없는 것만 생성) ======
   async function alreadySaved(item) {
     const folder = sanitize(settings.folderName || 'flow_output');
     const memo = sanitize(item.memo) || sanitize(item.id);
@@ -823,16 +848,155 @@
     }
   }
 
-  // ---------- 메인 루프 (v8.1) ----------
+  // ====== 일일 카운터 (storage 영속, 날짜별) ======
+  function dayKey() { const d = new Date(); return `gen_${d.getFullYear()}_${d.getMonth()+1}_${d.getDate()}`; }
+  function getDayCount() { return new Promise(r => chrome.storage.local.get([dayKey()], o => r(o[dayKey()] || 0))); }
+  function bumpDayCount() { return new Promise(r => { const k = dayKey(); chrome.storage.local.get([k], o => { const c = (o[k]||0)+1; chrome.storage.local.set({ [k]: c }, () => r(c)); }); }); }
+
+  // ====== 사람 같은 휴식 (넓은 분산 + 가끔 긴 멈춤) × slowdown ======
+  function humanRestMs() {
+    const r = Math.random();
+    let base;
+    if (r < 0.15) base = rand(2000, 6000);           // 가끔 짧게
+    else if (r < 0.85) base = rand(45000, 120000);   // 보통 45~120초
+    else base = rand(180000, 420000);                // 가끔 3~7분(딴짓)
+    return Math.round(base * safety.slowdown);
+  }
+
+  // ====== 행동 노이즈 (마우스 이동 + 가끔 스크롤) ======
+  async function behaviorNoise() {
+    try {
+      const n = 2 + Math.floor(Math.random() * 3);
+      for (let i = 0; i < n; i++) {
+        const x = Math.random() * window.innerWidth, y = Math.random() * window.innerHeight;
+        document.dispatchEvent(new MouseEvent('mousemove', { clientX: x, clientY: y, bubbles: true }));
+        await sleep(rand(120, 400));
+      }
+      if (Math.random() < 0.5) { window.scrollBy(0, rand(-300, 400)); await sleep(rand(300, 900)); }
+    } catch (e) {}
+  }
+
+  // ====== 처리량/세션 게이트 (캡·롱레스트·세션한도) → 'ok'|'stop' ======
+  async function safetyGate() {
+    const now = Date.now();
+    // 마라톤 금지: 연속 세션 시간 초과 시 강제 휴식
+    if ((now - safety.sessionStart) > SAFETY.maxSessionMin * 60000) {
+      const restMs = rand(SAFETY.longRestMin[0], SAFETY.longRestMin[1]) * 60000;
+      log(`😴 연속 ${SAFETY.maxSessionMin}분 — 강제 휴식 ${Math.round(restMs/60000)}분 (계정 안전)`);
+      await interruptibleWait(restMs);
+      safety.sessionStart = Date.now();
+      if (state === 'stopped' || state === 'force_stopped') return 'stop';
+    }
+    // 일일 캡
+    if ((await getDayCount()) >= SAFETY.dailyCap) {
+      log(`🧯 하루 생성 한도(${SAFETY.dailyCap}장) 도달 — 오늘은 종료(내일 다시 시작하면 빠진 것만)`);
+      return 'stop';
+    }
+    // 시간당 캡 (slowdown이면 더 빡빡하게)
+    safety.genTimes = safety.genTimes.filter(t => now - t < 3600000);
+    const cap = Math.max(3, Math.round(SAFETY.hourlyCap / safety.slowdown));
+    if (safety.genTimes.length >= cap) {
+      const waitMs = 3600000 - (now - safety.genTimes[0]) + 5000;
+      log(`🧯 시간당 한도(${cap}장) 도달 — ${Math.round(waitMs/60000)}분 쉼`);
+      await interruptibleWait(waitMs);
+      if (state === 'stopped' || state === 'force_stopped') return 'stop';
+    }
+    // N개마다 롱레스트
+    if (safety.itemsSinceRest >= SAFETY.longRestEvery) {
+      const restMs = rand(SAFETY.longRestMin[0], SAFETY.longRestMin[1]) * 60000;
+      log(`☕ ${SAFETY.longRestEvery}개 완료 — 롱레스트 ${Math.round(restMs/60000)}분`);
+      await interruptibleWait(restMs);
+      safety.itemsSinceRest = 0;
+      if (state === 'stopped' || state === 'force_stopped') return 'stop';
+    }
+    return 'ok';
+  }
+
+  // ====== 차단 복구 오버레이 (3버튼) ======
+  function removeBlockedOverlay() { const o = document.getElementById('__fh_blocked'); if (o) o.remove(); }
+  function showBlockedOverlay(reason) {
+    removeBlockedOverlay();
+    const ov = document.createElement('div');
+    ov.id = '__fh_blocked';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(5,7,28,.85);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR",sans-serif;';
+    ov.innerHTML = `
+      <div style="background:#0a0c24;border:1px solid #ec2123;border-radius:14px;padding:24px 26px;max-width:430px;color:#e8eaf0;box-shadow:0 12px 48px rgba(0,0,0,.7);">
+        <div style="font-size:18px;font-weight:800;color:#ec2123;">⚠️ Flow 이상활동 감지</div>
+        <p style="font-size:13px;color:#c9cee0;line-height:1.6;margin:12px 0;">자동 생성을 멈췄습니다 <span style="color:#7880a0;">(${reason})</span>.<br>화면의 <b>경고/캡차를 직접 해결</b>(필요시 새로고침·재로그인)하고, 경고가 <b>사라졌는지 확인</b>한 뒤 선택하세요.</p>
+        <p style="font-size:12px;color:#f0b429;margin-bottom:14px;">⚠ 반복 차단은 계정에 위험합니다. 확실치 않으면 충분히 쉬세요.</p>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <button id="__fh_resume" style="padding:10px;border:none;border-radius:8px;background:#00a86b;color:#fff;font-size:13px;font-weight:700;cursor:pointer;">▶ 지금 재개 (경고 해소 확인함 · 속도 절반)</button>
+          <button id="__fh_cool" style="padding:10px;border:none;border-radius:8px;background:#caa42a;color:#1a1a1a;font-size:13px;font-weight:700;cursor:pointer;">⏳ 쿨다운 후 자동 재개 (자리 비울 때)</button>
+          <button id="__fh_stopd" style="padding:10px;border:1px solid #ec2123;border-radius:8px;background:transparent;color:#ec2123;font-size:13px;font-weight:700;cursor:pointer;">■ 오늘 완전 중단</button>
+        </div>
+      </div>`;
+    document.body.appendChild(ov);
+  }
+  function awaitBlockChoice() {
+    return new Promise(resolve => {
+      const pick = (c) => { resolve(c); };
+      const r = document.getElementById('__fh_resume');
+      const cd = document.getElementById('__fh_cool');
+      const sd = document.getElementById('__fh_stopd');
+      if (r) r.onclick = () => pick('resume');
+      if (cd) cd.onclick = () => pick('cooldown');
+      if (sd) sd.onclick = () => pick('stop');
+      // 강제종료/중지도 감시
+      const iv = setInterval(() => {
+        if (state === 'force_stopped' || state === 'stopped') { clearInterval(iv); pick('stop'); }
+      }, 500);
+    });
+  }
+
+  // ====== 차단 처리 → 'resume' | 'stop' ======
+  async function handleBlock(reason) {
+    removeWaitOverlay();
+    state = 'paused_blocked';
+    safety.inEpisode = true;
+    log(`🛑 차단 감지(${reason}) — 자동 생성 정지. 더 이상 Generate를 누르지 않습니다`);
+
+    showBlockedOverlay(reason);
+    const choice = await awaitBlockChoice();
+    removeBlockedOverlay();
+
+    if (choice === 'stop') { runStats.stopReason = 'daily_limit'; return 'stop'; }
+
+    if (choice === 'resume') {
+      safety.slowdown = Math.min(safety.slowdown * 2, SAFETY.slowdownMax);
+      log(`▶ 사용자 재개 — 안전 위해 속도 절감(휴식 x${safety.slowdown})`);
+      state = 'running';
+      return 'resume';
+    }
+
+    // cooldown: 점증 쿨다운 후 프로브
+    if (safety.cooldownTier >= SAFETY.cooldownsMin.length) {
+      log('🛑 쿨다운 단계 모두 소진 — 장시간 차단. 24시간 뒤 재시도 권장. 오늘 종료');
+      runStats.stopReason = 'daily_limit';
+      return 'stop';
+    }
+    const min = SAFETY.cooldownsMin[safety.cooldownTier++];
+    const ms = Math.round(min * 60000 * (1 + (Math.random() * 2 - 1) * SAFETY.cooldownJitter));
+    const at = new Date(Date.now() + ms);
+    log(`⏳ 쿨다운 ${Math.round(ms/60000)}분 — ${at.toLocaleTimeString()} 프로브 예정 (단계 ${safety.cooldownTier}/${SAFETY.cooldownsMin.length})`);
+    await interruptibleWait(ms);
+    if (state === 'force_stopped' || state === 'stopped') { runStats.stopReason = runStats.stopReason || 'user_stop'; return 'stop'; }
+    safety.slowdown = Math.min(safety.slowdown * 2, SAFETY.slowdownMax);
+    log(`🔬 프로브 — 다음 1건으로 해제 확인 (속도 x${safety.slowdown})`);
+    state = 'running';
+    return 'resume';   // 다음 항목이 프로브; 또 차단되면 handleBlock 재호출 → 다음 단계
+  }
+
+  // ---------- 메인 루프 (v8.2) ----------
   async function runAutomation() {
-    if (state === 'running' || state === 'waiting_user' || state === 'downloading') {
+    if (state === 'running' || state === 'waiting_user' || state === 'downloading' || state === 'paused_blocked') {
       log('⚠️ 이미 실행 중');
       return;
     }
     state = 'running';
     resetRunStats();
+    resetSafety();
     const stage = settings.stage || 1;
-    const expectedImageCount = settings.expectedImageCount || 1;       // v8.1: 기본 1장
+    const expectedImageCount = settings.expectedImageCount || 1;       // 기본 1장
     const totalOriginal = settings.totalOriginal || prompts.length;
     const startNum = settings.startNum || 1;
     const maxItemAttempts = settings.maxItemAttempts || 3;             // 항목당 자동 재시도(re-make)
@@ -841,9 +1005,10 @@
     runStats.knownSrcsAtStart = collectAllImageSrcs();
 
     log('━━━━━━━━━━━━━━━━━━━━');
-    log(`▶ ${stage}단계 자동화 시작 (v8.1)`);
+    log(`▶ ${stage}단계 자동화 시작 (v8.2 · 안전모드)`);
     log(`   대상: ${prompts.length}개 (전체 ${totalOriginal}개 중 ${startNum}번부터)`);
-    log(`   장당 ${expectedImageCount}장 · 항목당 최대 ${maxItemAttempts}회 재시도 · 타임아웃 ${genTimeoutMs/60000}분`);
+    log(`   장당 ${expectedImageCount}장 · 항목당 ${maxItemAttempts}회 재시도 · 타임아웃 ${genTimeoutMs/60000}분`);
+    log(`   안전: 시간당 ${SAFETY.hourlyCap}·하루 ${SAFETY.dailyCap} 캡, ${SAFETY.longRestEvery}개마다 휴식, 쿨다운 ${SAFETY.cooldownsMin.join('/')}분`);
     log(`📁 저장 폴더: Downloads/${settings.folderName}/`);
 
     // 0) 이미 저장된 항목 사전 분류 (없는 것만 생성)
@@ -872,26 +1037,30 @@
         continue;
       }
 
+      // ── 안전 게이트: 처리량 캡·롱레스트·마라톤 ──
+      const gate = await safetyGate();
+      if (gate === 'stop') { if (!runStats.stopReason) runStats.stopReason = 'daily_limit'; state = 'stopped'; break; }
+      if (state === 'stopped' || state === 'force_stopped') break;
+
       log(`\n[${displayNum}/${totalOriginal}] ${item.id} | ${item.memo}`);
 
-      // ── 항목 단위 재시도 (re-make) ──
-      let success = false;
+      // ── 항목 단위 재시도 (re-make) + 차단 복구 ──
+      let success = false, dayStop = false;
       for (let attempt = 1; attempt <= maxItemAttempts; attempt++) {
         if (state === 'stopped' || state === 'force_stopped') break;
 
         if (attempt > 1) {
-          const w = Math.round(rand(30000, 90000));
+          const w = Math.round(rand(30000, 90000) * safety.slowdown);
           log(`🔁 재시도 ${attempt}/${maxItemAttempts} — ${Math.round(w / 1000)}초 대기 후`);
           await interruptibleWait(w);
           if (state === 'stopped' || state === 'force_stopped') break;
         }
 
-        // 차단 사전 체크
+        // 차단 사전 체크 → 복구 흐름
         if (detectBlocked()) {
-          log('🛑 이상활동/한도 감지 — 중단합니다');
-          runStats.stopReason = 'daily_limit';
-          state = 'stopped';
-          break;
+          const r = await handleBlock('이상활동/캡차');
+          if (r === 'stop') { dayStop = true; break; }
+          attempt = 0; continue;   // 복구됨 → 이 항목을 프로브로 다시(시도 횟수 리셋)
         }
 
         // 1) 프롬프트 입력 (stage2면 @[에셋] 첨부 포함)
@@ -924,46 +1093,66 @@
         if (forced || state === 'force_stopped') break;
         const urls = Object.values(results);
 
-        if (blocked) {
-          log('🛑 생성 중 이상활동/한도 감지 — 중단');
-          runStats.stopReason = 'daily_limit';
-          state = 'stopped';
-          break;
+        // 차단 신호 → 복구 흐름 (더 두드리지 않음)
+        if (blocked || detectBlocked()) {
+          const r = await handleBlock('생성 중 이상활동');
+          if (r === 'stop') { dayStop = true; break; }
+          attempt = 0; continue;   // 프로브 재시도
         }
 
         if (urls.length === 0) {
           runStats.consecutiveFails += 1;
-          log(`⚠️ 0장 생성 (${timedOut ? '타임아웃' : '실패'}) — 연속 실패 ${runStats.consecutiveFails}`);
-          if (runStats.consecutiveFails >= 3 || detectBlocked()) {
-            log('🛑 연속 3회/차단 — 한도 추정, 중단 (다시 시작하면 빠진 것만 재시도)');
-            runStats.stopReason = 'daily_limit';
-            state = 'stopped';
-            break;
+          log(`⚠️ 0장 생성 (${timedOut ? '타임아웃' : '실패'}) — 연속 ${runStats.consecutiveFails}`);
+          // 2연속 0장 = 차단 의심 → 안전 복구 흐름
+          if (runStats.consecutiveFails >= 2) {
+            const r = await handleBlock('연속 생성 실패(차단 의심)');
+            if (r === 'stop') { dayStop = true; break; }
+            attempt = 0; continue;
           }
-          continue;   // 같은 항목 재시도
+          continue;   // 단일 실패 → 같은 항목 재시도(일시적 오류 추정)
         }
 
         // 성공 → 다운로드
         runStats.consecutiveFails = 0;
         state = 'downloading';
+        await behaviorNoise();                 // 다운로드 전 행동 노이즈
         await downloadResults(urls, item);
         state = 'running';
         runStats.lastCompletedNum = displayNum;
         runStats.lastCompletedItem = item;
         runStats.completed.push({ num: displayNum, id: item.id, memo: item.memo });
+
+        // 안전 카운터 갱신
+        safety.genTimes.push(Date.now());
+        safety.itemsSinceRest += 1;
+        await bumpDayCount();
+        if (safety.inEpisode) {
+          safety.inEpisode = false; safety.episodes += 1; safety.cooldownTier = 0;
+          log(`✅ 차단 해제 확인 — 정상 재개 (세션 차단 ${safety.episodes}회)`);
+          if (safety.episodes >= SAFETY.blockEpisodesStop) {
+            log('🛑 세션 내 2회 차단 — 계정 보호 위해 오늘은 종료 (다시 시작하면 빠진 것만)');
+            dayStop = true;
+          }
+        }
         success = true;
         break;
       }
 
+      if (dayStop) { if (!runStats.stopReason) runStats.stopReason = 'daily_limit'; state = 'stopped'; }
       if (!success && state === 'running') {
         log(`⏭️ [${displayNum}] ${maxItemAttempts}회 모두 실패 — 건너뜀 (재실행 시 다시 시도)`);
         runStats.skipped.push({ num: displayNum, id: item.id, memo: item.memo });
       }
       progress(displayNum, totalOriginal);
-      await wait(800, 1500);
+      if (state === 'stopped' || state === 'force_stopped') break;
+
+      // 항목 간 사람 같은 휴식 + 행동 노이즈
+      await behaviorNoise();
+      await interruptibleWait(humanRestMs());
     }
 
     removeWaitOverlay();
+    removeBlockedOverlay();
 
     // ── 종료 처리 ──
     const wasForced = (state === 'force_stopped');
