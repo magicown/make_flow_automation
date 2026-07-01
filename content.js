@@ -40,6 +40,7 @@
   let state = 'idle';
   let prompts = [];
   let settings = {};
+  let _assetMissing = null;   // 에셋 정확매칭 실패 시 그 이름(중단 사유)
 
   // ---------- 실행 추적 (v8.0) ----------
   let runStats = null;   // 자동화 1회 실행의 누적 통계
@@ -363,23 +364,12 @@
   //   반환: { el, label } 또는 null
   function matchCandidate(candidates, name) {
     if (candidates.length === 0) return null;
-    const nameNFC = name.normalize('NFC');
-
-    // 1순위: 확장자 뗀 이름이 정확히 일치 (양쪽 NFC 정규화)
-    const exact = candidates.find(c => c.labelNoExt.normalize('NFC') === nameNFC);
-    if (exact) return { ...exact, matchType: 'exact' };
-
-    // 2순위: 검색 결과가 딱 1개
-    if (candidates.length === 1) return { ...candidates[0], matchType: 'single' };
-
-    // 3순위: 부분 일치 (NFC 정규화)
-    const partial = candidates.find(c => {
-      const lblNFC = c.labelNoExt.normalize('NFC');
-      return lblNFC.includes(nameNFC) || nameNFC.includes(lblNFC);
-    });
-    if (partial) return { ...partial, matchType: 'partial' };
-
-    return null;
+    // 공백·정규화 차이는 무시하되 '정확히 같은 이름'만 인정.
+    // 단일 결과 자동선택 / 부분 일치(포함) 자동선택은 하지 않는다 → 없으면 null(중단).
+    const norm = s => (s || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+    const target = norm(name);
+    const exact = candidates.find(c => norm(c.labelNoExt) === target);
+    return exact ? { ...exact, matchType: 'exact' } : null;
   }
 
   // 한 가지 형식(NFC 또는 NFD)으로 검색 + 매칭 시도
@@ -455,13 +445,14 @@
     if (stage === 2) {
       const assetNames = extractAssetNames(promptText);
       for (const name of assetNames) {
-        if (state === 'stopped') return false;
+        if (state === 'stopped' || state === 'force_stopped') return false;
         await wait(500, 900);
 
         const addBtn = getAddButton();
         if (!addBtn) {
-          log(`⚠️ + 버튼 못 찾음, "${name}" 건너뜀`);
-          continue;
+          _assetMissing = name;
+          log(`🛑 + 버튼 못 찾음 ("${name}") — 에셋 첨부 불가로 중단`);
+          return false;
         }
         addBtn.click();
         log(`🔗 "${name}" 에셋 팝업 열기`);
@@ -469,12 +460,19 @@
 
         const opened = await waitForAssetPopup();
         if (!opened) {
-          log(`⚠️ "${name}" 팝업 안 열림`);
-          continue;
+          _assetMissing = name;
+          log(`🛑 "${name}" 에셋 팝업 안 열림 — 중단`);
+          return false;
         }
 
         await wait(300, 600);
-        await searchAndSelectAsset(name);
+        const okAsset = await searchAndSelectAsset(name);
+        if (!okAsset) {
+          // 정확히 일치하는 에셋이 없음 → 잘못된 에셋을 붙이지 않고 중단
+          _assetMissing = name;
+          try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch (e) {}
+          return false;
+        }
         await waitForPopupClose();
         await wait(500, 900);
       }
@@ -1112,6 +1110,7 @@
     resetSafety();
     await ledgerInit();   // 생성 원장 로드
     _skipDbgDone = false;
+    _assetMissing = null;
     const stage = settings.stage || 1;
     const expectedImageCount = settings.expectedImageCount || 1;       // 기본 1장
     const totalOriginal = settings.totalOriginal || prompts.length;
@@ -1183,7 +1182,17 @@
         // 1) 프롬프트 입력 (stage2면 @[에셋] 첨부 포함)
         const ok = await inputPrompt(item.prompt, stage);
         if (state === 'force_stopped') break;
-        if (!ok) { log('❌ 입력 실패 — 재시도'); continue; }
+        if (!ok) {
+          if (_assetMissing) {
+            log(`🛑 에셋 "${_assetMissing}"을(를) Flow에서 정확히 못 찾음 — 자동화 중단.`);
+            log(`   ▶ 에셋 이름을 확인/업로드한 뒤 다시 시작하세요. (아무 에셋이나 붙이지 않습니다)`);
+            runStats.stopReason = 'asset_missing';
+            state = 'stopped';
+            dayStop = true;
+            break;
+          }
+          log('❌ 입력 실패 — 재시도'); continue;
+        }
         const finalText = await getEditorText();
         log(`📄 확인: "${finalText.substring(0, 50)}${finalText.length > 50 ? '...' : ''}"`);
 
