@@ -882,24 +882,29 @@
   // ---------- 다운로드 ----------
   async function downloadResults(imgUrls, item) {
     const total = imgUrls.length;
+    let allOk = true;
     for (let i = 0; i < imgUrls.length; i++) {
       // 중지 요청이 와도 이미 받은 이미지는 끝까지 다운로드
       const url = imgUrls[i];
       const filename = buildFilename(item, i, total);
+      let ok = false;
       try {
         const resp = await chrome.runtime.sendMessage({
           type: 'download', url, filename
         });
         if (resp && resp.ok) {
           log(`📥 저장: ${filename}`);
+          ok = true;
         } else {
           log(`⚠️ 저장 실패: ${filename} (${resp && resp.error})`);
         }
       } catch (e) {
         log(`⚠️ 다운로드 메시지 실패: ${e.message}`);
       }
+      if (!ok) allOk = false;
       await wait(200, 500);
     }
+    return allOk;   // 전부 성공해야 true
   }
 
   // ====== 안전(봇 회피) 설정 — 코드 상단 상수 ======
@@ -949,18 +954,18 @@
     ledgerPersist();
   }
 
-  // ====== 이미 저장된 항목 확인 (원장 + 다운로드 기록 둘 다) ======
+  // ====== 이미 저장된 항목 확인 — '실제 파일이 디스크에 있는지'를 권위로 ======
+  //   (원장 dl은 오기록 위험이 있어 스킵의 근거로 쓰지 않음. 파일이 실제로 있어야 스킵)
   async function alreadySaved(item) {
     const key = ledgerKey(item);
-    if (ledger[key] && ledger[key].dl) return true;                 // 원장: 다운로드 완료 기록 (기록 지워져도 유지)
     const folder = sanitize(settings.folderName || 'flow_output');
     const memo = sanitize(item.memo) || sanitize(item.id);
     if (!memo) return false;
     try {
       const r = await chrome.runtime.sendMessage({ type: 'checkExists', folder, memo });
-      if (r && r.exists) { ledgerSet(key, { dl: true }); return true; }   // 디스크에 있으면 원장에도 기록
+      if (r && r.exists) { ledgerSet(key, { dl: true }); return true; }   // 디스크에 실제 파일 있음 → 스킵
     } catch (e) {}
-    return false;
+    return false;   // 파일이 없으면 미완료 → 다시 생성
   }
 
   // 중지 가능한 긴 대기
@@ -1223,10 +1228,17 @@
         runStats.consecutiveFails = 0;
         state = 'downloading';
         await behaviorNoise();                 // 다운로드 전 행동 노이즈
-        await downloadResults(urls, item);
+        const dlOk = await downloadResults(urls, item);
         state = 'running';
 
-        // 완료 기록 (원장 dl:true)
+        if (!dlOk) {
+          // 다운로드 실패 → 완료로 치지 않음(원장 dl 기록 안 함) → 재실행 시 미완료로 잡혀 다시 시도
+          log(`⛔ [${displayNum}] 저장 실패 — 미완료 처리(재실행 시 다시 시도)`);
+          dlFailed = true;
+          break;
+        }
+
+        // 다운로드 성공 → 완료 기록 (원장 dl:true)
         ledgerSet(ledgerKey(item), { gen: true, dl: true });
         runStats.lastCompletedNum = displayNum;
         runStats.lastCompletedItem = item;
