@@ -956,6 +956,7 @@
 
   // ====== 이미 저장된 항목 확인 — '실제 파일이 디스크에 있는지'를 권위로 ======
   //   (원장 dl은 오기록 위험이 있어 스킵의 근거로 쓰지 않음. 파일이 실제로 있어야 스킵)
+  let _skipDbgDone = false;
   async function alreadySaved(item) {
     const key = ledgerKey(item);
     const folder = sanitize(settings.folderName || 'flow_output');
@@ -963,6 +964,10 @@
     if (!memo) return false;
     try {
       const r = await chrome.runtime.sendMessage({ type: 'checkExists', folder, memo });
+      if (!_skipDbgDone && r) {
+        _skipDbgDone = true;
+        log(`🔎 스킵진단: 찾는대상="${folder}/${memo}" · 다운로드기록 ${r.total}건 · 폴더매치=${r.strict} · 관대매치=${r.exists} · 기록예시=[${(r.sample || []).join('  ,  ')}]`);
+      }
       if (r && r.exists) { ledgerSet(key, { dl: true }); return true; }   // 디스크에 실제 파일 있음 → 스킵
     } catch (e) {}
     return false;   // 파일이 없으면 미완료 → 다시 생성
@@ -1106,6 +1111,7 @@
     resetRunStats();
     resetSafety();
     await ledgerInit();   // 생성 원장 로드
+    _skipDbgDone = false;
     const stage = settings.stage || 1;
     const expectedImageCount = settings.expectedImageCount || 1;       // 기본 1장
     const totalOriginal = settings.totalOriginal || prompts.length;

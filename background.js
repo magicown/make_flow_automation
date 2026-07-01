@@ -60,15 +60,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // 이미 저장된 파일인지 확인 (없는 것만 생성용)
   //   - 폴더 경로까지 포함해 매칭(다른 프로젝트 동명 파일 오탐 방지)
   if (msg.type === 'checkExists') {
-    const target = `${msg.folder}/${msg.memo}`.toLowerCase();   // 확장자 앞까지
-    chrome.downloads.search({ state: 'complete', limit: 3000, orderBy: ['-startTime'] }, (items) => {
-      const found = (items || []).some(it => {
-        if (it.exists === false) return false;
-        const fn = (it.filename || '').replace(/\\/g, '/').toLowerCase();
-        // {폴더}/{파일명}.(png|jpg|...) 형태로 끝나는지
-        return new RegExp('(^|/)' + target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(_\\d+)?\\.[a-z0-9]+$').test(fn);
+    const folder = (msg.folder || '').toLowerCase();
+    const memo = (msg.memo || '').toLowerCase();
+    chrome.downloads.search({ state: 'complete', limit: 5000, orderBy: ['-startTime'] }, (items) => {
+      const list = (items || []).filter(it => it.exists !== false);
+      const norm = it => (it.filename || '').replace(/\\/g, '/').toLowerCase();
+      const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      // 1차: {폴더}/{이름}.ext 로 끝나는지, 2차(폴더 무시): /{이름}.ext 로 끝나는지
+      const reFolder = new RegExp('(^|/)' + esc(folder + '/' + memo) + '(_\\d+| \\(\\d+\\))?\\.[a-z0-9]+$');
+      const reMemo   = new RegExp('/' + esc(memo) + '(_\\d+| \\(\\d+\\))?\\.[a-z0-9]+$');
+      let found = list.some(it => reFolder.test(norm(it)));
+      const foundLoose = found || list.some(it => reMemo.test(norm(it)));
+      sendResponse({
+        ok: true,
+        exists: foundLoose,               // 폴더 무시 매칭까지 포함(더 관대)
+        strict: found,
+        total: list.length,
+        sample: list.slice(0, 3).map(it => norm(it).split('/').slice(-2).join('/'))
       });
-      sendResponse({ ok: true, exists: found });
     });
     return true;
   }
