@@ -904,15 +904,12 @@
 
   // ====== 안전(봇 회피) 설정 — 코드 상단 상수 ======
   const SAFETY = {
-    cooldownsMin: [30, 120, 360],   // 점증 쿨다운: 30분 → 2시간 → 6시간
-    cooldownJitter: 0.15,           // ±15% 지터(규칙성 제거)
-    hourlyCap: 10,                  // 시간당 생성 캡
-    dailyCap: 50,                   // 하루 총 캡(날짜별, storage 영속)
-    longRestEvery: 5,               // N개마다 롱레스트
-    longRestMin: [10, 20],          // 롱레스트 분 범위
-    maxSessionMin: 75,              // 연속 N분 후 강제 휴식(마라톤 금지)
+    cooldownsMin: [30, 120, 360],   // 차단(문제) 시에만 적용되는 점증 쿨다운: 30분→2시간→6시간
+    cooldownJitter: 0.15,           // ±15% 지터
+    hourlyCap: 60,                  // 극단 안전장치(정상 사용에선 거의 안 걸림)
+    dailyCap: 300,                  // 극단 안전장치
     blockEpisodesStop: 2,           // 세션 내 차단 N회 → 오늘 종료
-    slowdownMax: 4                  // 복구 후 속도 절감 배율 상한
+    slowdownMax: 4                  // 차단 복구 후 속도 절감 배율 상한
   };
   let safety = null;
   function resetSafety() {
@@ -980,14 +977,10 @@
   function getDayCount() { return new Promise(r => chrome.storage.local.get([dayKey()], o => r(o[dayKey()] || 0))); }
   function bumpDayCount() { return new Promise(r => { const k = dayKey(); chrome.storage.local.get([k], o => { const c = (o[k]||0)+1; chrome.storage.local.set({ [k]: c }, () => r(c)); }); }); }
 
-  // ====== 사람 같은 휴식 (넓은 분산 + 가끔 긴 멈춤) × slowdown ======
+  // ====== 항목 간 휴식 ======
+  //   정상: 짧게(바로 다음). 차단 복구 후(slowdown>1)엔만 조금 늘어남.
   function humanRestMs() {
-    const r = Math.random();
-    let base;
-    if (r < 0.15) base = rand(2000, 6000);           // 가끔 짧게
-    else if (r < 0.85) base = rand(45000, 120000);   // 보통 45~120초
-    else base = rand(180000, 420000);                // 가끔 3~7분(딴짓)
-    return Math.round(base * safety.slowdown);
+    return Math.round(rand(1200, 4000) * safety.slowdown);
   }
 
   // ====== 행동 노이즈 (마우스 이동 + 가끔 스크롤) ======
@@ -1003,37 +996,22 @@
     } catch (e) {}
   }
 
-  // ====== 처리량/세션 게이트 (캡·롱레스트·세션한도) → 'ok'|'stop' ======
+  // ====== 처리량 게이트 (극단 안전장치만 — 정상은 그냥 통과) → 'ok'|'stop' ======
+  //   주기적 롱레스트·세션 강제휴식 제거. 캡은 아주 높아 정상 사용엔 안 걸림.
   async function safetyGate() {
     const now = Date.now();
-    // 마라톤 금지: 연속 세션 시간 초과 시 강제 휴식
-    if ((now - safety.sessionStart) > SAFETY.maxSessionMin * 60000) {
-      const restMs = rand(SAFETY.longRestMin[0], SAFETY.longRestMin[1]) * 60000;
-      log(`😴 연속 ${SAFETY.maxSessionMin}분 — 강제 휴식 ${Math.round(restMs/60000)}분 (계정 안전)`);
-      await interruptibleWait(restMs);
-      safety.sessionStart = Date.now();
-      if (state === 'stopped' || state === 'force_stopped') return 'stop';
-    }
-    // 일일 캡
+    // 하루 캡(극단 안전장치)
     if ((await getDayCount()) >= SAFETY.dailyCap) {
-      log(`🧯 하루 생성 한도(${SAFETY.dailyCap}장) 도달 — 오늘은 종료(내일 다시 시작하면 빠진 것만)`);
+      log(`🧯 하루 생성 한도(${SAFETY.dailyCap}) 도달 — 오늘은 종료`);
       return 'stop';
     }
-    // 시간당 캡 (slowdown이면 더 빡빡하게)
+    // 시간당 캡(극단 안전장치)
     safety.genTimes = safety.genTimes.filter(t => now - t < 3600000);
-    const cap = Math.max(3, Math.round(SAFETY.hourlyCap / safety.slowdown));
+    const cap = Math.max(10, Math.round(SAFETY.hourlyCap / safety.slowdown));
     if (safety.genTimes.length >= cap) {
       const waitMs = 3600000 - (now - safety.genTimes[0]) + 5000;
-      log(`🧯 시간당 한도(${cap}장) 도달 — ${Math.round(waitMs/60000)}분 쉼`);
+      log(`🧯 시간당 한도(${cap}) 도달 — ${Math.round(waitMs / 60000)}분 쉼`);
       await interruptibleWait(waitMs);
-      if (state === 'stopped' || state === 'force_stopped') return 'stop';
-    }
-    // N개마다 롱레스트
-    if (safety.itemsSinceRest >= SAFETY.longRestEvery) {
-      const restMs = rand(SAFETY.longRestMin[0], SAFETY.longRestMin[1]) * 60000;
-      log(`☕ ${SAFETY.longRestEvery}개 완료 — 롱레스트 ${Math.round(restMs/60000)}분`);
-      await interruptibleWait(restMs);
-      safety.itemsSinceRest = 0;
       if (state === 'stopped' || state === 'force_stopped') return 'stop';
     }
     return 'ok';
@@ -1136,7 +1114,7 @@
     log(`▶ ${stage}단계 자동화 시작 (v8.2 · 안전모드)`);
     log(`   대상: ${prompts.length}개 (전체 ${totalOriginal}개 중 ${startNum}번부터)`);
     log(`   장당 ${expectedImageCount}장 · 항목당 ${maxItemAttempts}회 재시도 · 타임아웃 ${genTimeoutMs/60000}분`);
-    log(`   안전: 시간당 ${SAFETY.hourlyCap}·하루 ${SAFETY.dailyCap} 캡, ${SAFETY.longRestEvery}개마다 휴식, 쿨다운 ${SAFETY.cooldownsMin.join('/')}분`);
+    log(`   안전: 정상은 바로바로 진행 · 문제(차단) 시에만 쿨다운 ${SAFETY.cooldownsMin.join('/')}분`);
     log(`📁 저장 폴더: Downloads/${settings.folderName}/`);
 
     // 0) 이미 저장된 항목 사전 분류 (없는 것만 생성)
